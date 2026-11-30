@@ -21,6 +21,27 @@ cp -a "$SRC/image/airootfs/." "$PROFILE/airootfs/"
 grep -v '^#' "$SRC/image/packages.extra" >> "$PROFILE/packages.x86_64"
 install -Dm755 "$WORK/target/release/linuxai-core" "$PROFILE/airootfs/usr/local/bin/linuxai-core"
 
+# Quickshell (the always-on layer) rebuilt against the Qt this image ships. Arch's binary can lag a Qt update, and then
+# warns it "is likely to cause crashes" (boot test, 2026-11-30: built against Qt 6.12.0, Qt was 6.12.1). Built from
+# Arch's own PKGBUILD at a pinned commit (its source tarball is checked by sha256), served from a local repo listed
+# ahead of Arch's so the image installs this build.
+echo "==> quickshell, against this Qt"
+QS_COMMIT=341378af3c7a59abd642842b61a2831f89220ae9   # Arch packaging, quickshell 0.3.2-1
+pacman -S --noconfirm --needed base-devel git >/dev/null
+id builder >/dev/null 2>&1 || useradd -m builder
+rm -rf "$WORK/quickshell" "$WORK/localrepo" && mkdir -p "$WORK/localrepo"
+git clone -q https://gitlab.archlinux.org/archlinux/packaging/packages/quickshell.git "$WORK/quickshell"
+git -C "$WORK/quickshell" checkout -q "$QS_COMMIT"
+# shellcheck disable=SC1091,SC2154
+pacman -S --noconfirm --needed $(cd "$WORK/quickshell" && source PKGBUILD && printf '%s\n' "${depends[@]}" "${makedepends[@]}" | grep -v '\.so$') >/dev/null
+sed -i 's/^pkgrel=.*/&.1/' "$WORK/quickshell/PKGBUILD"   # 0.3.2-1.1: ours, newer than Arch's 0.3.2-1
+chown -R builder "$WORK/quickshell"
+(cd "$WORK/quickshell" && runuser -u builder -- makepkg --noconfirm --nocheck -f >/dev/null)
+cp "$WORK"/quickshell/quickshell-*.pkg.tar.zst "$WORK/localrepo/"
+repo-add -q "$WORK/localrepo/linuxai-local.db.tar.gz" "$WORK"/localrepo/*.pkg.tar.zst
+sed -i "0,/^\[core\]/s##[linuxai-local]\nSigLevel = Optional TrustAll\nServer = file://$WORK/localrepo\n\n[core]#" "$PROFILE/pacman.conf"
+grep -q '^\[linuxai-local\]' "$PROFILE/pacman.conf"
+
 echo "==> prompt library"
 mkdir -p "$PROFILE/airootfs/home/linuxai/prompts"
 cp -r "$SRC/library/prompts/." "$PROFILE/airootfs/home/linuxai/prompts/"
