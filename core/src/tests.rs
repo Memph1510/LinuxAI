@@ -1738,3 +1738,52 @@ fn an_interrupted_program_is_not_run_again_after_a_restart() {
     assert_eq!(calls(&fake), vec!["set power.profile power-saver"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_document_matches_an_agreement_only_if_it_states_every_agreed_term() {
+    // Review 2026-11-30 #1: a confirmation naming only the destination was filed as matching the agreed rate.
+    let (c, _fake) = core();
+    let agree = json!({"plan": "agree", "steps": [{"do": "agree", "reference": "HL-9", "terms": {"rate_cents": 320000, "destination": "Dallas, TX"}}]});
+    assert_eq!(c.submit(&agree, "human")["result"]["status"], "done");
+    let check = |claim: Value| crate::agreements::check(&c.mem, &[claim], &json!("doc"))[0].clone();
+    let status = || c.mem.object(&crate::agreements::id("HL-9")).unwrap()["status"].clone();
+    // No rate: not a match, and the agreement isn't marked confirmed.
+    let r = check(json!({"id": "a", "reference": "HL-9", "destination": "Dallas, TX"}));
+    assert_eq!(r["matches"], false, "{r}");
+    assert_eq!((r["missing"].clone(), r["matched"].clone()), (json!(["rate_cents"]), json!(["destination"])));
+    assert_eq!(r["stated"], json!({"destination": "Dallas, TX"}), "what the document said, not what was agreed");
+    assert_eq!(status(), "agreed");
+    // No destination: the same.
+    let r = check(json!({"id": "b", "reference": "HL-9", "rate_cents": 320000}));
+    assert_eq!((r["matches"].clone(), r["missing"].clone()), (json!(false), json!(["destination"])), "{r}");
+    assert_eq!(status(), "agreed");
+    // Everything stated and the same: a match.
+    let r = check(json!({"id": "c", "reference": "HL-9", "rate_cents": 320000, "destination": "dallas, tx"}));
+    assert_eq!(r["matches"], true, "{r}");
+    assert_eq!(status(), "confirmed");
+    // The same document checked again replaces its entry rather than adding one.
+    check(json!({"id": "c", "reference": "HL-9", "rate_cents": 320000, "destination": "dallas, tx"}));
+    assert_eq!(c.mem.object(&crate::agreements::id("HL-9")).unwrap()["documents"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn the_human_s_terms_and_documents_survive_a_confirmed_or_disputed_status() {
+    // Review 2026-11-30 #2: once a document check made the agreement "confirmed" or "disputed", an AI `agree` replaced
+    // the human's terms and dropped the linked documents.
+    let (c, _fake) = core();
+    let assess = json!({"confidence": 0.9, "consequences": ["a record"], "outcomes": ["noted"]});
+    for (reference, claim_rate) in [("HL-10", 320000), ("HL-11", 300000)] {
+        let human = json!({"plan": "agree", "steps": [{"do": "agree", "reference": reference, "terms": {"rate_cents": 320000}}]});
+        assert_eq!(c.submit(&human, "human")["result"]["status"], "done");
+        crate::agreements::check(&c.mem, &[json!({"id": "x", "reference": reference, "rate_cents": claim_rate})], &json!("doc"));
+        let before = c.mem.object(&crate::agreements::id(reference)).unwrap();
+        assert!(before["status"] == "confirmed" || before["status"] == "disputed", "{before}");
+        let ai = json!({"plan": "agree", "assess": assess, "steps": [{"do": "agree", "reference": reference, "terms": {"rate_cents": 999}}]});
+        assert_eq!(c.submit(&ai, "ai")["result"]["status"], "done");
+        let a = c.mem.object(&crate::agreements::id(reference)).unwrap();
+        assert_eq!(a["terms"]["rate_cents"], 320000, "the human's terms stand: {a}");
+        assert_eq!(a["documents"].as_array().map(Vec::len), Some(1), "the checked document stays linked: {a}");
+        assert_eq!(a["proposed_change"]["terms"]["rate_cents"], 999, "{a}");
+        assert_eq!(a["confirmed_by_human"], true);
+    }
+}

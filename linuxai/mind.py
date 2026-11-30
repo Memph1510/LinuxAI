@@ -36,6 +36,12 @@ def _value(field: str, v) -> str:
     return str(v)
 
 
+def _stated(c: dict) -> str:
+    """What a document itself stated for an agreement's terms (never the agreement's own values: review 2026-11-30 #1)."""
+    stated = c.get("stated") or {}
+    return ", ".join(f"{_name(k)} {_value(k, v)}" for k, v in stated.items()) or "nothing of its terms"
+
+
 def agreement_lines(checked: list[dict]) -> str:
     """How a document compares with what was agreed, in words."""
     out = []
@@ -44,11 +50,14 @@ def agreement_lines(checked: list[dict]) -> str:
             out.append(f"{c['reference']}: matches terms you noted, which the human hasn't confirmed yet: ask them before "
                        f"treating it as agreed.")
         elif c.get("matches"):
-            out.append(f"{c['reference']}: matches what was agreed ({', '.join(c.get('compared') or [])}).")
+            out.append(f"{c['reference']}: matches what was agreed (the document states {_stated(c)}).")
         elif c.get("differences"):
             out.append(f"{c['reference']}: DIFFERS from what was agreed: " + "; ".join(
                 f"{_name(d['field'])} agreed {_value(d['field'], d['agreed'])}, the document says {_value(d['field'], d['claimed'])}"
                 for d in c["differences"]) + ".")
+        elif c.get("matched"):
+            out.append(f"{c['reference']}: the document states {_stated(c)}, as agreed, but doesn't state "
+                       f"{', '.join(_name(m) for m in c.get('missing') or [])}, so it isn't confirmed to match.")
         else:
             out.append(f"{c['reference']}: has an agreement, but the document states none of its terms.")
     return " ".join(out)
@@ -241,7 +250,7 @@ class Mind:
             if all(c.get("matches") and c.get("confirmed_by_human", True) for c in checked) \
                     and cited <= {c["reference"] for c in checked} and not d.get("issues") and not d.get("corrected"):
                 # Exactly what was agreed: filed with the agreement, no model needed.
-                terms = "; ".join(", ".join(f"{_name(k)} {_value(k, v)}" for k, v in (c.get("terms") or {}).items()) for c in checked)
+                terms = "; ".join(_stated(c) for c in checked)
                 self.core.request("tell", text=f"The {str(d.get('category') or 'document').replace('_', ' ')} from {d.get('from')} for "
                                                f"{', '.join(sorted(cited))} matches what was agreed ({terms}). Filed with the agreement.",
                                   **{"from": "mind"})

@@ -1316,10 +1316,12 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
             // (the AI's reading of an email, say) it's proposed: documents are still compared with it, but a match
             // isn't filed on its strength until the human confirms it.
             let by_human = exec.source == "human" || exec.human_answered;
-            // An agreement the human made is never overwritten by the AI's reading (independent review L2): different
-            // terms are kept beside it as a proposed change, for the human to confirm.
+            // An agreement the human made is never overwritten by the AI's reading (independent review L2), whatever
+            // a document check has made its status since (confirmed, disputed: review 2026-11-30 #2). Different terms
+            // are kept beside it as a proposed change, for the human to confirm.
+            let prev = ctx.mem.object(&id);
             if !by_human {
-                if let Some(prev) = ctx.mem.object(&id).filter(|o| o["status"] == "agreed" && o["confirmed_by_human"] == true) {
+                if let Some(prev) = prev.as_ref().filter(|o| o["confirmed_by_human"] == true) {
                     let terms = a.get("terms").cloned().unwrap_or(json!({}));
                     if prev["terms"] == terms {
                         return Ok(json!(id));
@@ -1333,9 +1335,11 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
                 }
             }
             let status = if by_human { "agreed" } else { "proposed" };
+            // Documents already checked against it stay linked, whoever writes the agreement.
+            let documents = prev.as_ref().map(|p| p["documents"].clone()).filter(Value::is_array).unwrap_or(json!([]));
             let fields = json!({"reference": reference, "terms": a.get("terms").cloned().unwrap_or(json!({})), "with": a.get("with"),
                 "about": a.get("about"), "thread": a.get("thread"), "status": status, "confirmed_by_human": by_human,
-                "documents": [], "by_plan": exec.name, "agreed": now()});
+                "documents": documents, "by_plan": exec.name, "agreed": now()});
             ctx.mem.put_object_with_id(&id, "agreement", &fields);
             ctx.bus.emit(ctx.mem, if by_human { "agreement.made" } else { "agreement.proposed" },
                          json!({"id": id, "reference": reference, "terms": fields["terms"]}));

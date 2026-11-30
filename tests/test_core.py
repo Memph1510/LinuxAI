@@ -1356,7 +1356,7 @@ def test_a_watched_page_wakes_the_ai_only_with_new_matching_rows():
 
 
 def test_a_document_that_matches_what_was_agreed_needs_no_model():
-    from linuxai.mind import Mind
+    from linuxai.mind import Mind, agreement_lines
     turns, told = [], []
 
     class FakeAgent:
@@ -1379,7 +1379,7 @@ def test_a_document_that_matches_what_was_agreed_needs_no_model():
     base = {"from": "dana@hollis-logistics.com", "authenticated": True, "subject": "Rate con HL-3100", "message": "obj:message/1",
             "contact": "contacts/hollis/dana", "claims": [claim]}
     ok = {"agreement": "obj:agreement/hl-3100", "reference": "HL-3100", "terms": {"rate_cents": 320000}, "compared": ["rate_cents"],
-          "differences": [], "matches": True}
+          "stated": {"rate_cents": 320000}, "matched": ["rate_cents"], "missing": [], "differences": [], "matches": True}
     mind.on_event({"kind": "message.received", "data": {**base, "category": "rate_confirmation", "agreements": [ok]}})
     assert turns == [] and told and "matches what was agreed (rate $3,200)" in told[0], told
     # The invoice bills $3,000: the AI hears about it now, with the difference spelled out.
@@ -1391,9 +1391,18 @@ def test_a_document_that_matches_what_was_agreed_needs_no_model():
     unconfirmed = {**ok, "confirmed_by_human": False}
     mind.on_event({"kind": "message.received", "data": {**base, "category": "rate_confirmation", "agreements": [unconfirmed]}})
     assert len(turns) == 2 and "hasn't confirmed" in turns[1][1] and len(told) == 1
+    # Review 2026-11-30 #1: a document stating only some of the agreed terms isn't filed as matching, and what it
+    # did state (not the agreement's values) is what the AI is shown.
+    partial = {**ok, "terms": {"rate_cents": 320000, "destination": "Dallas, TX"}, "stated": {"destination": "Dallas, TX"},
+               "matched": ["destination"], "missing": ["rate_cents"], "matches": False}
+    mind.on_event({"kind": "message.received", "data": {**base, "category": "rate_confirmation", "agreements": [partial]}})
+    assert len(told) == 1 and len(turns) == 3, "not filed as matching: the AI looks at it"
+    assert "doesn't state rate, so it isn't confirmed to match" in turns[2][1], turns[2][1]
+    assert "states destination Dallas, TX, as agreed, but doesn't state rate" in agreement_lines([partial]), agreement_lines([partial])
+    assert "$3,200" not in agreement_lines([partial])
     # A document citing something nobody agreed on goes the usual way (routine mail waits for the batch).
     mind.on_event({"kind": "message.received", "data": {**base, "category": "invoice_or_bill", "agreements": []}})
-    assert len(turns) == 2 and len(mind.mail_queue) == 1
+    assert len(turns) == 3 and len(mind.mail_queue) == 1
 
 
 def test_tool_inputs_are_checked_before_anything_runs(env):

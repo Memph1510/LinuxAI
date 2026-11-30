@@ -17,8 +17,11 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// For each claim that cites a reference with an agreement: which agreed terms it states, and any that differ.
-/// The agreement is marked confirmed or disputed and the document is linked to it.
+/// For each claim that cites a reference with an agreement: which agreed terms it states and matches, which it
+/// leaves out, and which differ, with exactly what it stated. It matches only if it states every agreed term and each
+/// is the same (review 2026-11-30 #1: a confirmation naming only the destination was filed as matching the rate).
+/// The agreement is marked confirmed (a full match) or disputed (a difference); a partial one changes nothing but is
+/// linked. The human's terms are never touched here.
 pub fn check(mem: &Memory, claims: &[Value], document: &Value) -> Vec<Value> {
     let mut out = vec![];
     for c in claims {
@@ -26,7 +29,8 @@ pub fn check(mem: &Memory, claims: &[Value], document: &Value) -> Vec<Value> {
         let aid = id(reference);
         let Some(a) = mem.object(&aid) else { continue };
         let terms = a["terms"].as_object().cloned().unwrap_or_default();
-        let (mut compared, mut differences) = (vec![], vec![]);
+        let (mut matched, mut missing, mut differences) = (vec![], vec![], vec![]);
+        let mut stated = serde_json::Map::new();
         for (field, agreed) in &terms {
             // An invoice states an amount; the agreement may call the same money a rate.
             let claimed = c.get(field).filter(|v| !v.is_null()).or_else(|| match field.as_str() {
@@ -34,21 +38,30 @@ pub fn check(mem: &Memory, claims: &[Value], document: &Value) -> Vec<Value> {
                 "amount_cents" => c.get("rate_cents"),
                 _ => None,
             }).filter(|v| !v.is_null());
-            let Some(claimed) = claimed else { continue };
-            compared.push(field.clone());
-            if !same(agreed, claimed) {
+            let Some(claimed) = claimed else {
+                missing.push(field.clone());
+                continue;
+            };
+            stated.insert(field.clone(), claimed.clone());
+            if same(agreed, claimed) {
+                matched.push(field.clone());
+            } else {
                 differences.push(json!({"field": field, "agreed": agreed, "claimed": claimed}));
             }
         }
-        let matches = !compared.is_empty() && differences.is_empty();
+        let matches = !terms.is_empty() && missing.is_empty() && differences.is_empty();
         let human = a["confirmed_by_human"] != false; // records from before this field existed were the human's
-        let mut docs = a["documents"].as_array().cloned().unwrap_or_default();
-        docs.push(json!({"document": document, "claim": c["id"], "matches": matches}));
+        // The same document checked again (a retried email) replaces its own entry, not a second one.
+        let mut docs: Vec<Value> = a["documents"].as_array().cloned().unwrap_or_default().into_iter()
+            .filter(|d| !(d["document"] == *document && d["claim"] == c["id"])).collect();
+        docs.push(json!({"document": document, "claim": c["id"], "matches": matches, "missing": missing, "differences": differences}));
         // A proposed agreement isn't confirmed by a document agreeing with it: the document may be where it came from.
         let status = if !differences.is_empty() { "disputed" } else if matches && human { "confirmed" } else { a["status"].as_str().unwrap_or("agreed") };
         mem.patch_object(&aid, &json!({"documents": docs, "status": status}));
-        out.push(json!({"agreement": aid, "reference": reference, "with": a["with"], "terms": terms, "compared": compared,
-                        "differences": differences, "matches": matches, "confirmed_by_human": human, "claim": c["id"]}));
+        let compared: Vec<String> = matched.iter().cloned().chain(differences.iter().map(|d| d["field"].as_str().unwrap_or("").to_string())).collect();
+        out.push(json!({"agreement": aid, "reference": reference, "with": a["with"], "terms": terms, "stated": stated,
+                        "matched": matched, "missing": missing, "compared": compared, "differences": differences,
+                        "matches": matches, "confirmed_by_human": human, "claim": c["id"]}));
     }
     out
 }
