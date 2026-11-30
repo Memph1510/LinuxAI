@@ -116,7 +116,7 @@ impl Workspace {
     fn forward_core_events(self: Arc<Self>) {
         let Some(core) = self.core.as_ref().map(|c| crate::client::Client::new(c.path.clone())) else { return };
         std::thread::spawn(move || loop {
-            if let Ok(events) = core.follow() {
+            if let Ok(events) = core.follow(None) {
                 for ev in events {
                     if !self.cdp.alive() || self.cdp.owner(&self.tab).is_none() {
                         return;

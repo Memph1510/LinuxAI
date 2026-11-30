@@ -1,6 +1,6 @@
 """VM checks for the independent review's C1 (issue #22): the AI has its own account, can't answer for the human, and
 its commands run in a sandbox. Run as root; each step that is the AI's runs as linuxai-ai.
-Usage: python3 ai_account.py account|socket|sandbox|organs|mind|core"""
+Usage: python3 ai_account.py account|socket|sandbox|organs|mind|core|restart"""
 import json
 import os
 import re
@@ -104,3 +104,55 @@ elif mode == "core":
     root_action = any(t == "uid 0" for t in told)
     print(f"core runs as {core_user}; mail runs as {mail_user}; an approved action still runs as root {root_action} "
           f"({(r.get('result') or {}).get('status')}; {(r.get('result') or {}).get('error', '')})")
+
+elif mode == "restart":
+    # Review 2026-11-30 #6: restart only the core; the mind and reach carry on (reconnect), and what happens after
+    # still reaches the human (a message, and an approval request).
+    key = "/home/linuxai/.config/linuxai/env"
+    made = not os.path.exists(key)
+    if made:  # a stand-in key, as in "mind": nothing here calls the API
+        os.makedirs(os.path.dirname(key), exist_ok=True)
+        with open(key, "w") as f:
+            f.write("ANTHROPIC_API_KEY=sk-ant-vmcheck-not-real\n")
+        os.chmod(key, 0o600)
+        sh(["chown", "-R", "linuxai:linuxai", "/home/linuxai/.config"])
+    sh(["systemctl", "start", "linuxai-mind.service"])
+    sent = "/tmp/reach-sent"
+    sh(["rm", "-f", sent, "/tmp/reach.cursor"])
+    reach = subprocess.Popen(["runuser", "-u", "linuxai", "--", "env", f"LINUXAI_NOTIFY_CMD=cat >> {sent}; echo >> {sent}",
+                              "LINUXAI_REACH_CURSOR=/tmp/reach.cursor", "linuxai-core", "reach"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def log() -> str:
+        return sh(["journalctl", "-u", "linuxai-mind", "-b", "--no-pager"])
+    for _ in range(60):
+        if "connected to the core" in log() and os.path.exists("/tmp/reach.cursor"):
+            break
+        time.sleep(2)
+    before = log().count("connected to the core")
+    sh(["systemctl", "restart", "linuxai-core"])
+    for _ in range(60):
+        if log().count("connected to the core") > before:
+            break
+        time.sleep(2)
+    mind_back = log().count("connected to the core") > before and sh(["systemctl", "is-active", "linuxai-mind"]) == "active"
+    ctl({"op": "tell", "text": "vmcheck after the restart"})
+    assess = {"confidence": 0.95, "consequences": ["changes a machine setting"], "outcomes": [{"if": "it misbehaves", "then": "set it back"}]}
+    plan = {"plan": "restart-check", "assess": assess, "steps": [{"do": "set", "what": "power.profile", "to": "power-saver"}]}
+    pid = ((ctl({"op": "submit", "plan": plan, "source": "ai"}, AI).get("result") or {}).get("plan_id", ""))
+    text = ""
+    for _ in range(30):
+        text = ""
+        if os.path.exists(sent):
+            with open(sent) as f:
+                text = f.read()
+        if "vmcheck after the restart" in text and pid and pid in text:
+            break
+        time.sleep(2)
+    ctl({"op": "answer", "plan_id": pid, "text": "no", "source": "human"})
+    reach_running = reach.poll() is None
+    reach.terminate()
+    sh(["systemctl", "stop", "linuxai-mind.service"])
+    if made:
+        os.remove(key)
+    print(f"after a core restart: the mind reconnected {mind_back}; reach still running {reach_running}; "
+          f"a message reached the human {'vmcheck after the restart' in text}; an approval request reached the human {bool(pid) and pid in text}")

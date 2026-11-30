@@ -322,7 +322,7 @@ fn a_crash_mid_plan_resumes_without_repeating_actions() {
         ex.approved = true;
         ex.counter = 0;
         let key = format!("{}:1", ex.id);
-        let j = mem.journal_begin(&ex.id, &key, "set", &json!({"what": "power.profile", "to": "A"}), "set A");
+        let j = mem.journal_begin(&ex.id, &key, "set", &json!({"what": "power.profile", "to": "A"}), "set A").unwrap();
         mem.journal_end(j, "done", "{}");
         mem.save_plan(&ex.id, &ex.name, &ex.source, "running", &serde_json::to_value(&ex).unwrap());
     }
@@ -1581,7 +1581,7 @@ fn after_a_restart_a_different_step_never_inherits_an_earlier_result() {
     // The same plan again, paused for approval; meanwhile its journal shows another action done at that position.
     let id2 = c.submit(&plan, "ai")["result"]["plan_id"].as_str().unwrap().to_string();
     let other = json!({"to": "dana@example.com", "subject": "x"});
-    let j = c.mem.journal_begin(&id2, &format!("{id2}:{pos}"), "send_email", &other, "send an email");
+    let j = c.mem.journal_begin(&id2, &format!("{id2}:{pos}"), "send_email", &other, "send an email").unwrap();
     c.mem.journal_end(j, "done", "{\"id\": \"m1\"}");
     let r = c.handle(&json!({"op": "answer", "source": "human", "plan_id": id2, "text": "yes"}));
     assert_eq!(r["result"]["status"], "failed", "it stops instead of taking the email's result: {r}");
@@ -1687,4 +1687,139 @@ fn acting_on_a_web_page_goes_through_the_humans_trust_per_site() {
     assert!(c.mem.mandates().contains(&("browse".to_string(), "https://dat.com".to_string())), "the site is trusted now");
     assert_eq!(c.submit(&plan("https://dat.com"), "ai")["result"]["status"], "done");
     assert_eq!(c.submit(&plan("https://evil.example"), "ai")["result"]["status"], "waiting:answer", "another site still asks");
+}
+
+#[test]
+fn no_action_runs_without_its_start_record() {
+    // Review 2026-11-30 #4: with the database refusing writes, the action ran anyway and left no journal entry, so a
+    // retry could do it again. Now the action needs its durable start record first.
+    let (c, fake) = core();
+    c.mem.refuse_writes();
+    let r = c.submit(&json!({"plan": "p", "steps": [{"do": "run", "program": "true"}]}), "human");
+    assert!(calls(&fake).is_empty(), "the handler must not be called: {r}");
+    assert!(r.to_string().contains("couldn't record") || r["ok"] == false, "{r}");
+}
+
+#[test]
+fn an_interrupted_program_is_not_run_again_after_a_restart() {
+    // Review 2026-11-30 #5: recovery reissued a `run` that was cut off (started, outcome unknown). A program may have
+    // done its work already; only actions that are harmless to repeat are repeated.
+    let dir = std::env::temp_dir().join(format!("linuxai-replay-{}", std::process::id()));
+    let db = dir.join("core.db");
+    let _ = std::fs::remove_dir_all(&dir);
+    let plan = json!({"plan": "update", "steps": [{"do": "run", "program": "pacman", "args": ["-Syu"]}]});
+    {
+        let mem = Memory::open(&db).unwrap();
+        let mut ex = engine::new_exec(&plan, "human");
+        ex.approved = true;
+        ex.counter = 0;
+        mem.journal_begin(&ex.id, &format!("{}:1", ex.id), "run", &json!({"program": "pacman", "args": ["-Syu"]}), "run pacman").unwrap();
+        mem.save_plan(&ex.id, &ex.name, &ex.source, "running", &serde_json::to_value(&ex).unwrap());
+    }
+    let fake = Fake::default();
+    let c = Arc::new(Core::new(Memory::open(&db).unwrap(), Box::new(fake.clone())));
+    c.recover();
+    assert!(calls(&fake).is_empty(), "not reissued: {:?}", calls(&fake));
+    let failed: Vec<Value> = c.handle(&json!({"op": "events", "since": 0, "limit": 100}))["events"].as_array().unwrap().iter()
+        .filter(|e| e["kind"] == "plan.failed").cloned().collect();
+    assert!(failed.iter().any(|e| e["data"]["error"].as_str().unwrap_or("").contains("unsure whether")), "the human is told: {failed:?}");
+    // A setting is harmless to repeat, so it is.
+    let plan = json!({"plan": "quiet", "steps": [{"do": "set", "what": "power.profile", "to": "power-saver"}]});
+    {
+        let mem = Memory::open(&db).unwrap();
+        let mut ex = engine::new_exec(&plan, "human");
+        ex.approved = true;
+        ex.counter = 0;
+        mem.journal_begin(&ex.id, &format!("{}:1", ex.id), "set", &json!({"what": "power.profile", "to": "power-saver"}), "set").unwrap();
+        mem.save_plan(&ex.id, &ex.name, &ex.source, "running", &serde_json::to_value(&ex).unwrap());
+    }
+    let c = Arc::new(Core::new(Memory::open(&db).unwrap(), Box::new(fake.clone())));
+    c.recover();
+    assert_eq!(calls(&fake), vec!["set power.profile power-saver"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_document_matches_an_agreement_only_if_it_states_every_agreed_term() {
+    // Review 2026-11-30 #1: a confirmation naming only the destination was filed as matching the agreed rate.
+    let (c, _fake) = core();
+    let agree = json!({"plan": "agree", "steps": [{"do": "agree", "reference": "HL-9", "terms": {"rate_cents": 320000, "destination": "Dallas, TX"}}]});
+    assert_eq!(c.submit(&agree, "human")["result"]["status"], "done");
+    let check = |claim: Value| crate::agreements::check(&c.mem, &[claim], &json!("doc"))[0].clone();
+    let status = || c.mem.object(&crate::agreements::id("HL-9")).unwrap()["status"].clone();
+    // No rate: not a match, and the agreement isn't marked confirmed.
+    let r = check(json!({"id": "a", "reference": "HL-9", "destination": "Dallas, TX"}));
+    assert_eq!(r["matches"], false, "{r}");
+    assert_eq!((r["missing"].clone(), r["matched"].clone()), (json!(["rate_cents"]), json!(["destination"])));
+    assert_eq!(r["stated"], json!({"destination": "Dallas, TX"}), "what the document said, not what was agreed");
+    assert_eq!(status(), "agreed");
+    // No destination: the same.
+    let r = check(json!({"id": "b", "reference": "HL-9", "rate_cents": 320000}));
+    assert_eq!((r["matches"].clone(), r["missing"].clone()), (json!(false), json!(["destination"])), "{r}");
+    assert_eq!(status(), "agreed");
+    // Everything stated and the same: a match.
+    let r = check(json!({"id": "c", "reference": "HL-9", "rate_cents": 320000, "destination": "dallas, tx"}));
+    assert_eq!(r["matches"], true, "{r}");
+    assert_eq!(status(), "confirmed");
+    // The same document checked again replaces its entry rather than adding one.
+    check(json!({"id": "c", "reference": "HL-9", "rate_cents": 320000, "destination": "dallas, tx"}));
+    assert_eq!(c.mem.object(&crate::agreements::id("HL-9")).unwrap()["documents"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn the_human_s_terms_and_documents_survive_a_confirmed_or_disputed_status() {
+    // Review 2026-11-30 #2: once a document check made the agreement "confirmed" or "disputed", an AI `agree` replaced
+    // the human's terms and dropped the linked documents.
+    let (c, _fake) = core();
+    let assess = json!({"confidence": 0.9, "consequences": ["a record"], "outcomes": ["noted"]});
+    for (reference, claim_rate) in [("HL-10", 320000), ("HL-11", 300000)] {
+        let human = json!({"plan": "agree", "steps": [{"do": "agree", "reference": reference, "terms": {"rate_cents": 320000}}]});
+        assert_eq!(c.submit(&human, "human")["result"]["status"], "done");
+        crate::agreements::check(&c.mem, &[json!({"id": "x", "reference": reference, "rate_cents": claim_rate})], &json!("doc"));
+        let before = c.mem.object(&crate::agreements::id(reference)).unwrap();
+        assert!(before["status"] == "confirmed" || before["status"] == "disputed", "{before}");
+        let ai = json!({"plan": "agree", "assess": assess, "steps": [{"do": "agree", "reference": reference, "terms": {"rate_cents": 999}}]});
+        assert_eq!(c.submit(&ai, "ai")["result"]["status"], "done");
+        let a = c.mem.object(&crate::agreements::id(reference)).unwrap();
+        assert_eq!(a["terms"]["rate_cents"], 320000, "the human's terms stand: {a}");
+        assert_eq!(a["documents"].as_array().map(Vec::len), Some(1), "the checked document stays linked: {a}");
+        assert_eq!(a["proposed_change"]["terms"]["rate_cents"], 999, "{a}");
+        assert_eq!(a["confirmed_by_human"], true);
+    }
+}
+
+#[test]
+fn a_search_finds_an_old_record_and_reminders_skip_the_past() {
+    // Review 2026-11-30 #9: one bill followed by 5,000 newer ones; a lookup by the first bill's reference found nothing.
+    let (c, _fake) = core();
+    c.mem.put_object("bill", None, &json!({"reference": "INV-0001", "amount_cents": 100}));
+    for i in 0..5000 {
+        c.mem.put_object("bill", None, &json!({"reference": format!("INV-N{i}"), "amount_cents": 200}));
+    }
+    let find = |spec: Value| c.submit(&json!({"plan": "look", "steps": [{"let": "x", "find": spec}, {"tell": "{$x}"}]}), "human");
+    let r = find(json!({"type": "bill", "where": {"reference": "inv-0001"}}));
+    assert_eq!(r["result"]["status"], "done", "{r}");
+    let told = c.mem.events_since(0, 100000).into_iter().filter(|e| e["kind"] == "ai.tell").last().unwrap();
+    assert!(told["data"]["text"].as_str().unwrap().contains("INV-0001"), "{told}");
+    // Filters that aren't plain text still apply after the SQL narrowing, and the limit counts matches only.
+    let t = std::time::Instant::now();
+    let r = find(json!({"type": "bill", "where": {"amount_cents": ["<", 150]}, "pick": "oldest"}));
+    assert_eq!(r["result"]["status"], "done", "{r}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+
+    // Calendar: 6,000 past events and one coming up. The reminder for it comes, and the tick reads only what can
+    // fall in its window.
+    let past = crate::memory::now() - 30.0 * 86400.0;
+    for i in 0..6000 {
+        c.mem.put_object("event", None, &json!({"title": format!("old {i}"), "start": past + i as f64, "end": past + i as f64 + 3600.0, "status": "confirmed"}));
+    }
+    let soon = crate::memory::now() + 300.0;
+    c.mem.put_object("event", None, &json!({"title": "Dispatch call", "start": soon, "end": soon + 1800.0, "status": "confirmed"}));
+    for i in 0..10 {
+        c.mem.put_object("event", None, &json!({"title": format!("newer {i}"), "start": past, "end": past + 60.0, "status": "confirmed"}));
+    }
+    let t = std::time::Instant::now();
+    let agenda = crate::calendar::agenda(&c.mem, crate::memory::now(), crate::memory::now() + 900.0);
+    assert_eq!(agenda.iter().map(|e| e["title"].as_str().unwrap()).collect::<Vec<_>>(), vec!["Dispatch call"]);
+    assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
 }

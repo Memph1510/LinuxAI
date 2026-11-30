@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 URGENT_MAIL = {"load_offer", "rate_confirmation", "payment", "calendar"}
@@ -36,6 +37,20 @@ def _value(field: str, v) -> str:
     return str(v)
 
 
+class TurnFailed(Exception):
+    """A background turn that didn't complete (the model's API failed, or the core couldn't be reached)."""
+
+    def __init__(self, why: str, transient: bool = True):
+        super().__init__(why)
+        self.transient = transient
+
+
+def _stated(c: dict) -> str:
+    """What a document itself stated for an agreement's terms (never the agreement's own values: review 2026-11-30 #1)."""
+    stated = c.get("stated") or {}
+    return ", ".join(f"{_name(k)} {_value(k, v)}" for k, v in stated.items()) or "nothing of its terms"
+
+
 def agreement_lines(checked: list[dict]) -> str:
     """How a document compares with what was agreed, in words."""
     out = []
@@ -44,11 +59,14 @@ def agreement_lines(checked: list[dict]) -> str:
             out.append(f"{c['reference']}: matches terms you noted, which the human hasn't confirmed yet: ask them before "
                        f"treating it as agreed.")
         elif c.get("matches"):
-            out.append(f"{c['reference']}: matches what was agreed ({', '.join(c.get('compared') or [])}).")
+            out.append(f"{c['reference']}: matches what was agreed (the document states {_stated(c)}).")
         elif c.get("differences"):
             out.append(f"{c['reference']}: DIFFERS from what was agreed: " + "; ".join(
                 f"{_name(d['field'])} agreed {_value(d['field'], d['agreed'])}, the document says {_value(d['field'], d['claimed'])}"
                 for d in c["differences"]) + ".")
+        elif c.get("matched"):
+            out.append(f"{c['reference']}: the document states {_stated(c)}, as agreed, but doesn't state "
+                       f"{', '.join(_name(m) for m in c.get('missing') or [])}, so it isn't confirmed to match.")
         else:
             out.append(f"{c['reference']}: has an agreement, but the document states none of its terms.")
     return " ".join(out)
@@ -56,7 +74,7 @@ def agreement_lines(checked: list[dict]) -> str:
 
 class Mind:
     def __init__(self, agent: Any, core: Any, strategy: str | None = None, clock: Callable[[], float] = time.time,
-                 batch_secs: float | None = None):
+                 batch_secs: float | None = None, state: Path | str | None = None):
         self.agent = agent
         self.core = core
         self.strategy = strategy or os.environ.get("LINUXAI_MIND", "ladder")
@@ -66,9 +84,72 @@ class Mind:
         self.mail_queue: list[dict] = []
         self.reflect_queue: list[dict] = []
         self.queued_since: float | None = None
+        # Work that didn't get done (review 2026-11-30 #7): events whose handling failed, kept and tried again later.
+        self.redo: list[dict] = []
+        self.retry_at = 0.0
+        self.failures = 0
+        self.told_failing = False
+        # The last event handled: after a restart (of the core or the mind) the mind picks up after it.
+        self.cursor: int | None = None
+        self.state = Path(state) if state else None
+        self._load()
+
+    # ---- what's pending survives a restart -------------------------------------------------------------
+    def _load(self) -> None:
+        if not self.state or not self.state.exists():
+            return
+        try:
+            s = json.loads(self.state.read_text())
+        except (OSError, ValueError):
+            return
+        self.mail_queue, self.reflect_queue = s.get("mail") or [], s.get("reflect") or []
+        self.redo, self.cursor = s.get("redo") or [], s.get("cursor")
+        self.failures, self.retry_at = s.get("failures") or 0, s.get("retry_at") or 0.0
+        if self.mail_queue or self.reflect_queue:
+            self.queued_since = s["queued_since"] if s.get("queued_since") is not None else self.clock()
+
+    def save(self) -> None:
+        if not self.state:
+            return
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"mail": self.mail_queue, "reflect": self.reflect_queue, "redo": self.redo,
+                                   "cursor": self.cursor, "queued_since": self.queued_since, "failures": self.failures,
+                                   "retry_at": self.retry_at}, default=str))
+        tmp.replace(self.state)
+
+    def _backoff(self, tries: int) -> float:
+        return min(60.0 * 2 ** max(tries - 1, 0), 3600.0)
+
+    def _failed(self, what: str, e: Exception) -> None:
+        """A background turn failed: kept for later; the human hears once if it keeps failing."""
+        self.failures += 1
+        self.retry_at = self.clock() + self._backoff(self.failures)
+        print(f"linuxai mind: couldn't handle {what} ({e}); kept, trying again in {int(self.retry_at - self.clock())}s",
+              flush=True)
+        if self.failures >= 3 and not self.told_failing:
+            self.told_failing = True
+            try:
+                self.core.request("tell", text=f"I couldn't handle {what} ({e}). I've kept it and will keep trying.",
+                                  **{"from": "mind"})
+            except Exception as told:  # noqa: BLE001 - the core may be what's failing; the work is kept either way
+                print(f"linuxai mind: couldn't tell the human either ({told})", flush=True)
+
+    def _succeeded(self) -> None:
+        self.failures, self.retry_at, self.told_failing = 0, 0.0, False
 
     # ---- events -----------------------------------------------------------------------------------
     def on_event(self, ev: dict) -> None:
+        try:
+            self._dispatch(ev)
+        except Exception as e:  # noqa: BLE001 - whatever failed, the event is kept and tried again
+            self.redo.append({"ev": ev, "tries": 1, "due": self.clock() + self._backoff(1)})
+            self._failed(f"'{ev.get('kind')}'", e)
+        if isinstance(ev.get("id"), int):
+            self.cursor = ev["id"]
+        self.tick()
+
+    def _dispatch(self, ev: dict) -> None:
         kind, d = ev.get("kind"), ev.get("data") or {}
         if kind == "plan.needs_thought":
             # Only if it still needs a decision: a habit, the human or an earlier event may have handled it already.
@@ -86,7 +167,6 @@ class Mind:
             # No model needed to say a page stopped working.
             self.core.request("tell", text=f"A page I'm watching ({d.get('url')}) stopped showing anything: {d.get('problem')} "
                                            f"It may need you to log in.", **{"from": "mind"})
-        self.tick()
 
     def still_needs_thought(self, plan_id: str) -> bool:
         try:
@@ -95,17 +175,41 @@ class Mind:
             return True
 
     def tick(self) -> None:
-        """Handle what's been waiting, once it has waited long enough (call this now and then)."""
-        if self.queued_since is not None and self.clock() - self.queued_since >= self.batch_secs:
+        """Handle what's been waiting, once it has waited long enough (call this now and then). What's pending is
+        saved afterwards, so a restart loses none of it."""
+        now = self.clock()
+        for r in [r for r in self.redo if r["due"] <= now]:
+            self.redo.remove(r)
+            try:
+                self._dispatch(r["ev"])
+                self._succeeded()
+            except Exception as e:  # noqa: BLE001
+                tries = r["tries"] + 1
+                self.redo.append({"ev": r["ev"], "tries": tries, "due": now + self._backoff(tries)})
+                self._failed(f"'{r['ev'].get('kind')}'", e)
+        if self.queued_since is not None and now - self.queued_since >= self.batch_secs and now >= self.retry_at:
             self.flush()
+        self.save()
 
     def flush(self) -> None:
-        mail, refl = self.mail_queue, self.reflect_queue
-        self.mail_queue, self.reflect_queue, self.queued_since = [], [], None
-        if mail:
-            self._mail_batch(mail)
-        if refl:
-            self._reflect_batch(refl)
+        """Handle the batches. Each is removed only once its turn completed (review 2026-11-30 #7: both queues were
+        cleared first, so a failed turn lost them)."""
+        failed = None
+        for name, run in (("mail_queue", self._mail_batch), ("reflect_queue", self._reflect_batch)):
+            items = list(getattr(self, name))
+            if not items:
+                continue
+            try:
+                run(items)
+                setattr(self, name, getattr(self, name)[len(items):])
+            except Exception as e:  # noqa: BLE001 - kept for the next try
+                failed = failed or e
+        if failed:
+            n = len(self.mail_queue) + len(self.reflect_queue)
+            self._failed(f"{n} waiting item{'s' if n != 1 else ''} (emails or finished work)", failed)
+        else:
+            self._succeeded()
+        self.queued_since = self.queued_since if (self.mail_queue or self.reflect_queue) else None
 
     def _queue(self, q: list, item: dict) -> None:
         q.append(item)
@@ -118,9 +222,12 @@ class Mind:
         if outside:
             self.agent.toolbox.outside_seen = True
         try:
-            self.agent.turn(text)
+            ok = self.agent.turn(text)
         finally:
             self.agent.config.effort = self.base_effort
+        if ok is False:
+            raise TurnFailed(getattr(self.agent, "last_error", None) or "the turn didn't complete",
+                             bool(getattr(self.agent, "last_error_transient", True)))
 
     # ---- what the AI would otherwise look up, gathered by the core in one go -----------------------
     def _playbooks(self, category: str | None) -> str:
@@ -241,7 +348,7 @@ class Mind:
             if all(c.get("matches") and c.get("confirmed_by_human", True) for c in checked) \
                     and cited <= {c["reference"] for c in checked} and not d.get("issues") and not d.get("corrected"):
                 # Exactly what was agreed: filed with the agreement, no model needed.
-                terms = "; ".join(", ".join(f"{_name(k)} {_value(k, v)}" for k, v in (c.get("terms") or {}).items()) for c in checked)
+                terms = "; ".join(_stated(c) for c in checked)
                 self.core.request("tell", text=f"The {str(d.get('category') or 'document').replace('_', ' ')} from {d.get('from')} for "
                                                f"{', '.join(sorted(cited))} matches what was agreed ({terms}). Filed with the agreement.",
                                   **{"from": "mind"})

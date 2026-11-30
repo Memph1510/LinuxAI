@@ -20,7 +20,68 @@ pub fn which(prog: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Output kept from a stream: its start and its end, at most `HEAD + TAIL` bytes however much the program prints.
+struct Bounded {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: bool,
+}
+
+const HEAD: usize = 8000;
+const TAIL: usize = 8000;
+
+impl Bounded {
+    fn push(&mut self, mut b: &[u8]) {
+        let room = HEAD.saturating_sub(self.head.len()).min(b.len());
+        self.head.extend_from_slice(&b[..room]);
+        b = &b[room..];
+        for &x in b {
+            if self.tail.len() == TAIL {
+                self.tail.pop_front();
+                self.dropped = true;
+            }
+            self.tail.push_back(x);
+        }
+    }
+    fn text(&self) -> String {
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        let sep = if self.dropped { "\n…\n" } else { "" };
+        format!("{}{sep}{}", String::from_utf8_lossy(&self.head), String::from_utf8_lossy(&tail))
+    }
+}
+
+type Drained = (std::sync::Arc<std::sync::Mutex<Bounded>>, std::sync::mpsc::Receiver<()>);
+
+/// Read a stream to its end while the program runs, so a full pipe never stops it (review 2026-11-30 #8). What's read
+/// so far is there to take at any time; the receiver hears when the stream ended.
+fn drain(r: Option<impl std::io::Read + Send + 'static>) -> Drained {
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Bounded { head: vec![], tail: Default::default(), dropped: false }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let k = kept.clone();
+    std::thread::spawn(move || {
+        if let Some(mut r) = r {
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut k) = k.lock() {
+                    k.push(&buf[..n]);
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    (kept, rx)
+}
+
+fn taken(d: &Drained, until: Instant) -> String {
+    let _ = d.1.recv_timeout(until.saturating_duration_since(Instant::now()));
+    d.0.lock().map(|k| k.text()).unwrap_or_default()
+}
+
 fn cmd(prog: &str, args: &[&str], timeout: Duration) -> Result<(i32, String), String> {
+    use std::os::unix::process::CommandExt;
     if !which(prog) {
         return Err(format!("{prog} is not installed"));
     }
@@ -29,28 +90,30 @@ fn cmd(prog: &str, args: &[&str], timeout: Duration) -> Result<(i32, String), St
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0) // its own group, so a timeout stops whatever it started too
         .spawn()
         .map_err(|e| format!("{prog}: {e}"))?;
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) if start.elapsed() > timeout => {
+                // SAFETY: kill has no memory-safety preconditions; the negative pid names the child's own group.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.kill();
+                let _ = child.wait(); // reaped, not left a zombie
                 return Err(format!("{prog} timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e.to_string()),
         }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    if text.len() > 16000 {
-        let cut = text.len() - 8000;
-        text = format!("{}\n…\n{}", &text[..8000.min(cut)], &text[cut..]);
-    }
-    Ok((out.status.code().unwrap_or(-1), text.trim().to_string()))
+    };
+    // Something it started in the background may hold the pipes open: don't wait on that forever.
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut text = taken(&out, until);
+    text.push_str(&taken(&err, until));
+    Ok((status.code().unwrap_or(-1), text.trim().to_string()))
 }
 
 // ---- what needs root (independent review M4) -----------------------------------------------
@@ -448,5 +511,31 @@ impl Organs for LinuxHost {
             }
             other => Err(format!("the host has no verb '{other}'")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_verbose_command_finishes_and_a_stuck_one_is_stopped() {
+        // Review 2026-11-30 #8: 1 MiB of output filled the pipe, and the command timed out instead of finishing.
+        for stream in ["", " 1>&2"] {
+            let t = Instant::now();
+            let (code, text) = cmd("sh", &["-c", &format!("head -c 1048576 /dev/zero | tr '\\0' a{stream}; echo done{stream}")],
+                                   Duration::from_secs(20)).unwrap();
+            assert_eq!(code, 0);
+            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+            assert!(text.len() <= HEAD + TAIL + 10 && text.ends_with("done"), "kept bounded, with the end: {}", text.len());
+        }
+        // A command still running at its timeout is stopped and reaped, with whatever it started.
+        let t = Instant::now();
+        assert!(cmd("sh", &["-c", "sleep 30 & sleep 30"], Duration::from_secs(1)).unwrap_err().contains("timed out"));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Something left running in the background doesn't hold up a command that finished.
+        let t = Instant::now();
+        let (_, text) = cmd("sh", &["-c", "sleep 30 & echo hi"], Duration::from_secs(20)).unwrap();
+        assert!(text.contains("hi") && t.elapsed() < Duration::from_secs(5), "{text} {:?}", t.elapsed());
     }
 }

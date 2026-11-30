@@ -70,11 +70,12 @@ class Core:
             raise CoreError("no response from linuxai-core")
         return json.loads(buf)
 
-    def follow(self) -> Iterator[dict]:
-        """Yield every event from now on (blocks)."""
+    def follow(self, since: int | None = None) -> Iterator[dict]:
+        """Yield every event from now on (blocks; ends when the core goes away). With `since`, first every event
+        recorded after that id, with no gap before the live ones."""
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(self.path)
-        s.sendall(b'{"op":"follow"}\n')
+        s.sendall((json.dumps({"op": "follow"} if since is None else {"op": "follow", "since": since}) + "\n").encode())
         f = s.makefile("r", encoding="utf-8")
         f.readline()  # {"ok": true, "following": true}
         for line in f:

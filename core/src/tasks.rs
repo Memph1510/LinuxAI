@@ -464,9 +464,13 @@ impl Core {
                 if let Err(e) = crate::peer::may_write(peer, typ, &req["fields"], None) {
                     return json!({"ok": false, "error": e});
                 }
-                let id = self.mem.put_object(typ, req["handle"].as_str(), &req["fields"]);
-                self.emit("memory.stored", json!({"id": id, "type": typ}));
-                json!({"ok": true, "id": id})
+                match self.mem.try_put_object(typ, req["handle"].as_str(), &req["fields"], req["upsert"] == true) {
+                    Ok(id) => {
+                        self.emit("memory.stored", json!({"id": id, "type": typ}));
+                        json!({"ok": true, "id": id})
+                    }
+                    Err(e) => json!({"ok": false, "error": format!("not stored: {e}")}),
+                }
             }
             "find" => {
                 let state = self.state.lk().clone();

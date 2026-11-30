@@ -132,11 +132,35 @@ fn serve_with(core: Arc<core::Core>, stream: UnixStream, ai: &[u32]) {
             }
         }
         if req["op"] == "follow" {
-            // Stream every event from now on, one JSON object per line.
+            // Stream every event from now on, one JSON object per line. With `since` (the last event id the client
+            // handled), first everything recorded after it, with no gap before the live stream and nothing twice: the
+            // live subscription starts before the stored events are read, and live events already sent are skipped
+            // (review 2026-11-30 #6: a client that reconnects after a core restart misses nothing).
             let (tx, rx) = mpsc::channel();
             core.subscribers.lk().push(tx);
             let _ = writeln!(writer, "{}", json!({"ok": true, "following": true}));
+            let mut sent = i64::MIN;
+            if let Some(mut since) = req["since"].as_i64() {
+                loop {
+                    let page = core.mem.events_since(since, 500);
+                    for ev in &page {
+                        if writeln!(writer, "{ev}").is_err() {
+                            return;
+                        }
+                    }
+                    match page.last().and_then(|e| e["id"].as_i64()) {
+                        Some(id) => {
+                            since = id;
+                            sent = id;
+                        }
+                        None => break,
+                    }
+                }
+            }
             for ev in rx {
+                if ev["id"].as_i64().map(|id| id <= sent).unwrap_or(false) {
+                    continue;
+                }
                 if writeln!(writer, "{ev}").is_err() {
                     return;
                 }
@@ -327,7 +351,7 @@ fn main() {
             let c = client::Client::new(arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket));
             c.wait_until_up();
             let mut out = std::io::stdout().lock();
-            for ev in c.follow()? {
+            for ev in c.follow(None)? {
                 if writeln!(out, "{ev}").and_then(|_| out.flush()).is_err() {
                     break;
                 }

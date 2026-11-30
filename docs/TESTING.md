@@ -28,6 +28,25 @@ In the owner's cloud environment the key is stored as `LINUXAI_ANTHROPIC_API_KEY
 doesn't pick it up. Pass it to a command explicitly, without printing it:
 `ANTHROPIC_API_KEY="$LINUXAI_ANTHROPIC_API_KEY" python3 tests/uat.py`.
 
+## After the second independent review (2026-11-30)
+
+- **Core:** 133 passed, as root, as an unprivileged user (as CI runs), and under `TZ=America/Los_Angeles`.
+- **AI layer:** 106 passed, as root and unprivileged.
+- **New regression tests** (each fails on the code the review was against): an agreement matches only with every
+  term stated; the human's terms and documents survive a confirmed or disputed status; an email is in only when the
+  core has it; no action without its start record; an interrupted program isn't run again (Rust and the `kill -9`
+  test, which now checks the whole effect history); the mind keeps work until a turn succeeds and survives its own
+  restart; the mind and reach pick up after a core restart (real core, real reach); a command printing 1 MiB on
+  either stream finishes; a stuck one is stopped with its children; a search finds a record older than 5,000 newer
+  ones; reminders skip 6,000 past events; a weekly New York meeting keeps 8 a.m. across fall and spring changes; a
+  Blender without OpenImageDenoise renders (with a stand-in `bpy`: no Blender here).
+- **Boot test: 44/44** at `754038f`, with one more check: restart only the core, then a message and an approval
+  request still reach the human (the review's suggestion for #6). The first run failed one check that wasn't this
+  change's: Arch's `quickshell` had been built against Qt 6.12.0 while Qt was 6.12.1, and warned it "is likely to
+  cause crashes". The ISO build now rebuilds Quickshell against the image's Qt (the owner's choice).
+- **Not run:** Blender itself (not installed here; the review saw the denoiser failure on its machine); the real
+  model (no cost spent on this round); real hardware.
+
 ## Last full run (2026-11-22, the first with the real model)
 
 - **Core:** 110 passed.

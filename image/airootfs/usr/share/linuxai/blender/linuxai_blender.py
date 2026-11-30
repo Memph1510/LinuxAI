@@ -518,8 +518,16 @@ def run_ops(ops: list) -> list:
 # Rendering, checking and exporting
 # ------------------------------------------------------------------------------------------------
 
+def denoiser_missing(s) -> bool:
+    """Cycles is set to denoise with OpenImageDenoise and this Blender was built without it (review 2026-11-30 #11:
+    the default render failed with "build has no OpenImageDenoise support")."""
+    built = getattr(getattr(bpy.app, "build_options", None), "openimagedenoise", True)
+    return not built and getattr(s.cycles, "denoiser", "OPENIMAGEDENOISE") == "OPENIMAGEDENOISE"
+
+
 def render(output: str, frame=None, width=None, height=None, samples=None, engine=None, denoise=None) -> dict:
     s = bpy.context.scene
+    note = None
     if s.camera is None:
         raise OpError("the scene has no camera to render from (add one with the camera op)")
     keep = (s.render.engine, s.render.resolution_x, s.render.resolution_y, s.render.resolution_percentage,
@@ -537,8 +545,14 @@ def render(output: str, frame=None, width=None, height=None, samples=None, engin
             s.cycles.device = "CPU" if os.environ.get("LINUXAI_BLENDER_GPU") != "1" else s.cycles.device
             if samples:
                 s.cycles.samples = int(samples)
-            if denoise is not None:
-                s.cycles.use_denoising = bool(denoise)
+            want = s.cycles.use_denoising if denoise is None else bool(denoise)
+            if want and denoiser_missing(s):
+                if denoise:
+                    raise OpError("this Blender has no OpenImageDenoise, so it can't denoise: render with denoise false "
+                                  "(more samples make up for it)")
+                want = False  # left to the scene: render the way this Blender can, and say so
+                note = "this Blender has no OpenImageDenoise, so it rendered without denoising (more samples make up for it)"
+            s.cycles.use_denoising = want
         elif samples:
             s.eevee.taa_render_samples = int(samples)
         if frame is not None:
@@ -547,8 +561,11 @@ def render(output: str, frame=None, width=None, height=None, samples=None, engin
         s.render.image_settings.file_format = "PNG"
         t = time.time()
         bpy.ops.render.render(write_still=True)
-        return {"path": output, "seconds": round(time.time() - t, 1), "engine": s.render.engine,
-                "size": [s.render.resolution_x, s.render.resolution_y], "check": picture_check(output)}
+        out = {"path": output, "seconds": round(time.time() - t, 1), "engine": s.render.engine,
+               "size": [s.render.resolution_x, s.render.resolution_y], "check": picture_check(output)}
+        if note:
+            out["note"] = note
+        return out
     finally:
         (s.render.engine, s.render.resolution_x, s.render.resolution_y, s.render.resolution_percentage,
          s.render.filepath, s.render.image_settings.file_format, s.cycles.use_denoising) = keep

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS mandates(id INTEGER PRIMARY KEY, verb TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY, type TEXT NOT NULL, handle TEXT, fields TEXT NOT NULL,
                                     created REAL NOT NULL, updated REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS objects_type ON objects(type, created);
+CREATE INDEX IF NOT EXISTS objects_reference ON objects(type, lower(json_extract(fields, '$.reference')));
 CREATE INDEX IF NOT EXISTS plans_status ON plans(status);
 CREATE TABLE IF NOT EXISTS saved   (name TEXT PRIMARY KEY, body TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks   (id TEXT PRIMARY KEY, parent TEXT, status TEXT NOT NULL, body TEXT NOT NULL,
@@ -151,13 +152,15 @@ impl Memory {
     }
 
     // ---- journal ----
-    pub fn journal_begin(&self, plan_id: &str, key: &str, verb: &str, args: &Value, explain: &str) -> i64 {
+    /// The durable record that an action is about to happen. An action never runs without it (review 2026-11-30 #4):
+    /// if it can't be written, the caller doesn't act.
+    pub fn journal_begin(&self, plan_id: &str, key: &str, verb: &str, args: &Value, explain: &str) -> Result<i64, String> {
         let db = self.c();
-        self.wr(db.execute(
+        let ok = self.wr(db.execute(
             "INSERT INTO journal(ts, plan_id, step_key, verb, args, explain, status) VALUES (?1,?2,?3,?4,?5,?6,'started')",
             params![now(), plan_id, key, verb, args.to_string(), explain],
         ));
-        db.last_insert_rowid()
+        if ok { Ok(db.last_insert_rowid()) } else { Err(self.write_failures().1) }
     }
 
     pub fn journal_end(&self, id: i64, status: &str, result: &str) {
@@ -329,6 +332,69 @@ impl Memory {
             params![id, typ, handle, fields.to_string(), t],
         ));
         id
+    }
+
+    /// `put_object` that says whether the write happened (review 2026-11-30 #3: a failed write used to come back as an
+    /// id for a record that doesn't exist). With a handle and `upsert`, a record of that type and handle is updated in
+    /// place, so a retry (an email ingested again after a failure) doesn't make a second one.
+    pub fn try_put_object(&self, typ: &str, handle: Option<&str>, fields: &Value, upsert: bool) -> Result<String, String> {
+        if let (true, Some(h)) = (upsert, handle) {
+            let existing: Option<String> = self.c().query_row("SELECT id FROM objects WHERE type=?1 AND handle=?2 ORDER BY created LIMIT 1",
+                                                               params![typ, h], |r| r.get(0)).optional().ok().flatten();
+            if let Some(id) = existing {
+                let ok = self.wr(self.c().execute("UPDATE objects SET fields=?1, updated=?2 WHERE id=?3", params![fields.to_string(), now(), id]));
+                return if ok { Ok(id) } else { Err(self.write_failures().1) };
+            }
+        }
+        let before = self.write_failures().0;
+        let id = self.put_object(typ, handle, fields);
+        if self.write_failures().0 > before { Err(self.write_failures().1) } else { Ok(id) }
+    }
+
+    /// Objects of a type that meet `cond` (SQL over `fields`, written by the core, never from a request; `args` bind
+    /// its `?`s) and then `keep`, newest first (or oldest), stopping once `limit` are found. Filtering comes before
+    /// the limit, so an old record is found however many newer ones there are (review 2026-11-30 #9). `keep` must not
+    /// use the memory (the database is held while it runs).
+    pub fn objects_query(&self, typ: &str, cond: &str, args: Vec<rusqlite::types::Value>, newest_first: bool,
+                         limit: Option<usize>, mut keep: impl FnMut(&Value) -> bool) -> Vec<Value> {
+        let db = self.c();
+        let sql = format!("SELECT id, handle, fields, created FROM objects WHERE type=? {}{} ORDER BY created {}",
+                          if cond.is_empty() { "" } else { "AND " }, cond, if newest_first { "DESC" } else { "ASC" });
+        let Ok(mut st) = db.prepare(&sql) else { return vec![] };
+        let mut all = vec![rusqlite::types::Value::Text(typ.to_string())];
+        all.extend(args);
+        let Ok(rows) = st.query_map(rusqlite::params_from_iter(all), |r| {
+            let f: String = r.get(2)?;
+            let mut v = serde_json::from_str::<Value>(&f).unwrap_or(json!({}));
+            if let Value::Object(m) = &mut v {
+                m.insert("id".into(), Value::String(r.get(0)?));
+                m.insert("type".into(), Value::String(typ.to_string()));
+                if let Some(h) = r.get::<_, Option<String>>(1)? {
+                    m.insert("handle".into(), Value::String(h));
+                }
+                m.insert("created".into(), json!(r.get::<_, f64>(3)?));
+            }
+            Ok(v)
+        }) else { return vec![] };
+        let mut out = vec![];
+        for v in rows.flatten() {
+            if keep(&v) {
+                out.push(v);
+                if limit.map(|n| out.len() >= n).unwrap_or(false) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Objects of a type whose `field` is exactly `value` (a text field such as an id from outside), newest first.
+    pub fn objects_with(&self, typ: &str, field: &str, value: &str, limit: Option<usize>) -> Vec<Value> {
+        if !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return vec![];
+        }
+        self.objects_query(typ, &format!("json_extract(fields, '$.{field}') = ?"), vec![value.to_string().into()], true, limit,
+                           |o| o[field] == value)
     }
 
     /// Objects of a type, newest first. Field filtering happens in the engine.

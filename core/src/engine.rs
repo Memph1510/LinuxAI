@@ -388,25 +388,35 @@ fn find(spec: &Value, vars: &Map<String, Value>, ctx: &Ctx) -> Result<Value, Str
         spec["where"] = w;
     }
     let typ = spec.get("type").and_then(Value::as_str).ok_or("find needs a type")?;
-    let mut items = ctx.mem.objects_of(typ, 5000);
-    if let Some(from) = spec.get("from").and_then(Value::as_str) {
-        let f = from.trim_start_matches('@').to_lowercase();
-        items.retain(|o| {
-            ["from", "handle", "org"].iter().any(|k| {
-                o.get(*k).map(|v| display(v).trim_start_matches('@').to_lowercase() == f).unwrap_or(false)
-            })
-        });
+    let from = spec.get("from").and_then(Value::as_str).map(|f| f.trim_start_matches('@').to_lowercase());
+    let w = spec.get("where").and_then(Value::as_object).cloned().unwrap_or_default();
+    let keep = |o: &Value| {
+        from.as_ref().map(|f| ["from", "handle", "org"].iter().any(|k| {
+            o.get(*k).map(|v| display(v).trim_start_matches('@').to_lowercase() == *f).unwrap_or(false)
+        })).unwrap_or(true) && where_matches(o, &w)
+    };
+    let pick = spec.get("pick").and_then(Value::as_str);
+    let limit = if pick.is_some() { Some(1) } else { spec.get("last").and_then(Value::as_u64).map(|n| n as usize) };
+    // Filtered before the limit, however old the match (review 2026-11-30 #9: a lookup by a unique reference missed a
+    // record older than the newest 5,000). A field asked to equal some text is narrowed in SQL first: text that isn't a
+    // number equals only text the same apart from ASCII case, which SQL's lower() matches exactly.
+    let (mut cond, mut args): (Vec<String>, Vec<rusqlite::types::Value>) = (vec![], vec![]);
+    if let Some(h) = spec.get("handle").and_then(Value::as_str) {
+        cond.push("handle = ?".into());
+        args.push(h.to_string().into());
     }
-    if let Some(Value::Object(w)) = spec.get("where") {
-        items.retain(|o| where_matches(o, w));
+    for (k, want) in &w {
+        if let Some(t) = want.as_str().filter(|t| to_num(&json!(t)).is_none()) {
+            // id, type, handle and created are the record's columns, not its fields.
+            if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !["id", "type", "handle", "created"].contains(&k.as_str()) {
+                cond.push(format!("lower(json_extract(fields, '$.{k}')) = lower(?)"));
+                args.push(t.to_string().into());
+            }
+        }
     }
-    match spec.get("pick").and_then(Value::as_str) {
-        Some("newest") => return Ok(items.first().cloned().unwrap_or(Value::Null)),
-        Some("oldest") => return Ok(items.last().cloned().unwrap_or(Value::Null)),
-        _ => {}
-    }
-    if let Some(n) = spec.get("last").and_then(Value::as_u64) {
-        items.truncate(n as usize);
+    let items = ctx.mem.objects_query(typ, &cond.join(" AND "), args, pick != Some("oldest"), limit, keep);
+    if pick.is_some() {
+        return Ok(items.into_iter().next().unwrap_or(Value::Null));
     }
     Ok(Value::Array(items))
 }
@@ -435,6 +445,12 @@ pub struct Report {
     /// The cited outside facts, as the core recorded them (provenance from the core, not the AI).
     pub outside_facts: Vec<Value>,
     pub explain: Vec<String>,
+}
+
+/// Actions that may be repeated when a restart left their outcome unknown: setting a value, a limit, or a service's
+/// state ends the same however many times it's done. Everything else is asked about, not repeated.
+fn replay_safe(verb: &str) -> bool {
+    matches!(verb, "set" | "limit" | "start" | "stop" | "restart")
 }
 
 /// A target the human could actually see and say "always" to: a literal value, not `$var`, `{$var}` or a pattern.
@@ -1306,10 +1322,12 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
             // (the AI's reading of an email, say) it's proposed: documents are still compared with it, but a match
             // isn't filed on its strength until the human confirms it.
             let by_human = exec.source == "human" || exec.human_answered;
-            // An agreement the human made is never overwritten by the AI's reading (independent review L2): different
-            // terms are kept beside it as a proposed change, for the human to confirm.
+            // An agreement the human made is never overwritten by the AI's reading (independent review L2), whatever
+            // a document check has made its status since (confirmed, disputed: review 2026-11-30 #2). Different terms
+            // are kept beside it as a proposed change, for the human to confirm.
+            let prev = ctx.mem.object(&id);
             if !by_human {
-                if let Some(prev) = ctx.mem.object(&id).filter(|o| o["status"] == "agreed" && o["confirmed_by_human"] == true) {
+                if let Some(prev) = prev.as_ref().filter(|o| o["confirmed_by_human"] == true) {
                     let terms = a.get("terms").cloned().unwrap_or(json!({}));
                     if prev["terms"] == terms {
                         return Ok(json!(id));
@@ -1323,9 +1341,11 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
                 }
             }
             let status = if by_human { "agreed" } else { "proposed" };
+            // Documents already checked against it stay linked, whoever writes the agreement.
+            let documents = prev.as_ref().map(|p| p["documents"].clone()).filter(Value::is_array).unwrap_or(json!([]));
             let fields = json!({"reference": reference, "terms": a.get("terms").cloned().unwrap_or(json!({})), "with": a.get("with"),
                 "about": a.get("about"), "thread": a.get("thread"), "status": status, "confirmed_by_human": by_human,
-                "documents": [], "by_plan": exec.name, "agreed": now()});
+                "documents": documents, "by_plan": exec.name, "agreed": now()});
             ctx.mem.put_object_with_id(&id, "agreement", &fields);
             ctx.bus.emit(ctx.mem, if by_human { "agreement.made" } else { "agreement.proposed" },
                          json!({"id": id, "reference": reference, "terms": fields["terms"]}));
@@ -1374,14 +1394,19 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
         }
         match status.as_str() {
             "done" => return Ok(serde_json::from_str(&result).unwrap_or(Value::Null)),
-            "started" if spec.effect >= Effect::External => {
-                return Err(format!("unsure whether '{verb}' completed before a restart; not repeating it"))
+            // Started, outcome unknown (a restart cut it off). Repeat it only if repeating is known to be harmless;
+            // anything else (a program, a message, a booking) may have done its work already (review 2026-11-30 #5).
+            "started" if !replay_safe(verb) => {
+                return Err(format!("unsure whether '{}' finished before LinuxAI restarted, so it isn't run again. \
+                                    Check whether it did its work; run it again if it didn't", verbs::explain(spec, &args)))
             }
             _ => {}
         }
     }
     let text = verbs::explain(spec, &args);
-    let jid = ctx.mem.journal_begin(&exec.id, &key, verb, &args, &text);
+    // No action without its durable start record: otherwise a failure here and a retry could do the work twice.
+    let jid = ctx.mem.journal_begin(&exec.id, &key, verb, &args, &text)
+        .map_err(|e| format!("couldn't record '{text}' before doing it ({e}), so it wasn't done"))?;
     ctx.bus.emit(ctx.mem, "action.started", json!({"plan": exec.name, "plan_id": exec.id, "explain": text}));
     // The calendar is the core's own; everything else goes to the organs. Both are journaled, so nothing repeats.
     let result = match verb {
