@@ -388,7 +388,11 @@ fn find(spec: &Value, vars: &Map<String, Value>, ctx: &Ctx) -> Result<Value, Str
         spec["where"] = w;
     }
     let typ = spec.get("type").and_then(Value::as_str).ok_or("find needs a type")?;
-    let mut items = ctx.mem.objects_of(typ, 5000);
+    // An exact handle (a stable key) is looked up directly, however old the record.
+    let mut items = match spec.get("handle").and_then(Value::as_str) {
+        Some(h) => ctx.mem.objects_by_handle(typ, h),
+        None => ctx.mem.objects_of(typ, 5000),
+    };
     if let Some(from) = spec.get("from").and_then(Value::as_str) {
         let f = from.trim_start_matches('@').to_lowercase();
         items.retain(|o| {

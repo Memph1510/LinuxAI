@@ -490,8 +490,14 @@ impl Core {
                 } else if let Err(e) = crate::peer::may_emit(kind, peer, &ai) {
                     json!({"ok": false, "error": e})
                 } else {
+                    // Acknowledged only once it's on record: an organ (mail) keeps its work until then.
+                    let before = self.mem.write_failures().0;
                     self.emit(kind, req.get("data").cloned().unwrap_or(json!({})));
-                    json!({"ok": true})
+                    if self.mem.write_failures().0 > before {
+                        json!({"ok": false, "error": format!("not recorded: {}", self.mem.write_failures().1)})
+                    } else {
+                        json!({"ok": true})
+                    }
                 }
             }
             "tell" => {

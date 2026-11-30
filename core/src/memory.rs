@@ -333,6 +333,37 @@ impl Memory {
         id
     }
 
+    /// `put_object` that says whether the write happened (review 2026-11-30 #3: a failed write used to come back as an
+    /// id for a record that doesn't exist). With a handle and `upsert`, a record of that type and handle is updated in
+    /// place, so a retry (an email ingested again after a failure) doesn't make a second one.
+    pub fn try_put_object(&self, typ: &str, handle: Option<&str>, fields: &Value, upsert: bool) -> Result<String, String> {
+        if let (true, Some(h)) = (upsert, handle) {
+            let existing: Option<String> = self.c().query_row("SELECT id FROM objects WHERE type=?1 AND handle=?2 ORDER BY created LIMIT 1",
+                                                               params![typ, h], |r| r.get(0)).optional().ok().flatten();
+            if let Some(id) = existing {
+                let ok = self.wr(self.c().execute("UPDATE objects SET fields=?1, updated=?2 WHERE id=?3", params![fields.to_string(), now(), id]));
+                return if ok { Ok(id) } else { Err(self.write_failures().1) };
+            }
+        }
+        let before = self.write_failures().0;
+        let id = self.put_object(typ, handle, fields);
+        if self.write_failures().0 > before { Err(self.write_failures().1) } else { Ok(id) }
+    }
+
+    /// The objects of a type with this exact handle (a stable key, e.g. an email's), however old.
+    pub fn objects_by_handle(&self, typ: &str, handle: &str) -> Vec<Value> {
+        let db = self.c();
+        let Ok(mut st) = db.prepare("SELECT id, type, fields FROM objects WHERE type=?1 AND handle=?2 ORDER BY created DESC") else { return vec![] };
+        st.query_map(params![typ, handle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map(|rows| rows.flatten().map(|(id, t, f)| {
+                let mut v: Value = serde_json::from_str(&f).unwrap_or(json!({}));
+                v["id"] = json!(id);
+                v["type"] = json!(t);
+                v
+            }).collect())
+            .unwrap_or_default()
+    }
+
     /// Objects of a type, newest first. Field filtering happens in the engine.
     pub fn objects_of(&self, typ: &str, limit: i64) -> Vec<Value> {
         let db = self.c();
