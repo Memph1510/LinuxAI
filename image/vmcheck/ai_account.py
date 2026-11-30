@@ -122,7 +122,8 @@ elif mode == "restart":
     reach = subprocess.Popen(["runuser", "-u", "linuxai", "--", "env", f"LINUXAI_NOTIFY_CMD=cat >> {sent}; echo >> {sent}",
                               "LINUXAI_REACH_CURSOR=/tmp/reach.cursor", "linuxai-core", "reach"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    log = lambda: sh(["journalctl", "-u", "linuxai-mind", "-b", "--no-pager"])  # noqa: E731
+    def log() -> str:
+        return sh(["journalctl", "-u", "linuxai-mind", "-b", "--no-pager"])
     for _ in range(60):
         if "connected to the core" in log() and os.path.exists("/tmp/reach.cursor"):
             break
@@ -140,7 +141,10 @@ elif mode == "restart":
     pid = ((ctl({"op": "submit", "plan": plan, "source": "ai"}, AI).get("result") or {}).get("plan_id", ""))
     text = ""
     for _ in range(30):
-        text = open(sent).read() if os.path.exists(sent) else ""
+        text = ""
+        if os.path.exists(sent):
+            with open(sent) as f:
+                text = f.read()
         if "vmcheck after the restart" in text and pid and pid in text:
             break
         time.sleep(2)
