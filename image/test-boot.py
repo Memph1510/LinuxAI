@@ -187,6 +187,8 @@ LATE_CHECKS = [
      "python3 /tmp/aicheck.py core", r"core runs as linuxai-core; mail runs as linuxai-mail; an approved action still runs as root True"),
     ("the background AI runs as its own account and can't read the key file", "python3 /tmp/aicheck.py mind",
      r"runs as linuxai-ai; connected to the core True; its account can read the key file no", 240),
+    ("after a restart of the core alone, the mind and reach carry on: a message and an approval request still reach the human",
+     "python3 /tmp/aicheck.py restart", r"the mind reconnected True; .*a message reached the human True; an approval request reached the human True", 300),
 ]
 
 
