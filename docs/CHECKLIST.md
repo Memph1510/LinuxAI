@@ -165,6 +165,25 @@ The rest, fixed 2026-11-23 at the owner's request ("Fix H4 and the other deferre
 What stays: the core can still do what root can, but only through that one systemd path, as approved plans need
 (installs, services, power); the human keeps passwordless sudo on the live image until the install (LX-SEC-2).
 
+### Second independent review (2026-11-30, `60_Review/LinuxAI-Code-Review-2026-11-30.md` on Drive)
+
+Against main `6fb29cc`. Eleven findings, fixed in the reviewer's suggested order (journal and recovery, then mail,
+then agreements, then background delivery, then the rest). Each has a regression test that fails on the old code.
+
+| # | Gap | Fix |
+|---|---|---|
+| 1 | A rate confirmation naming only the destination was filed as matching the agreed $3,200 rate, and the message quoted the agreement's terms | A document matches only if it states every agreed term and each is the same; the check reports matched, missing and conflicting terms and what the document stated. A partial one isn't filed: the AI is shown what it left out. The message quotes the document, not the agreement. |
+| 2 | Once a document check made an agreement "confirmed" or "disputed", an AI `agree` replaced the human's terms and emptied its documents | The guard checks that the human confirmed the terms, whatever the status; the AI's reading goes beside it as a proposed change; linked documents stay whoever writes the agreement. |
+| 3 | An email counted as received when the core had accepted none of it (and fetching had marked it read) | Every write that matters (the message, its facts, the calendar, the agreements check, the event) must be acknowledged; until then the raw email is kept in `pending/` under its hash and retried, idempotently (stable keys, `upsert`). The human is told once that it's kept. |
+| 4 | An action ran after its journal entry failed to write; a retry could repeat it | No start record, no action: the step fails before anything is done. |
+| 5 | After a restart, an interrupted `run` (any program) was run again | Only actions that end the same however often they're done (`set`, `limit`, `start`, `stop`, `restart`) are repeated; anything else stops the plan with "unsure whether it finished" for the human to check. The crash test checks the whole effect history. |
+| 6 | When the core restarted, the mind and reach exited cleanly, and their units only restarted on failure | Both reconnect with backoff and pick up after the last event they handled (a durable cursor); the core's `follow` takes `since` and sends what was recorded after it, then the live stream, gap-free and once each. Units restart always. The boot test restarts only the core and checks a message and an approval request still reach the human. |
+| 7 | A failed batch dropped queued mail and finished work; the timer thread could die; model errors were swallowed | Queued items are removed only after their turn completes; a failed event is kept and retried with backoff; what's pending (and the cursor) is saved to disk; the human hears once if it keeps failing; the timer survives errors; `Agent.turn` says whether it completed and whether the error is worth retrying. |
+| 8 | A command printing 1 MiB stalled until its timeout | Output is read while the program runs (first and last 8 KB kept per stream); a timeout kills the program's whole process group and reaps it. |
+| 9 | A lookup by a unique reference missed a record older than the newest 5,000; reminders parsed 5,000 events every tick | Filtered before the limit, with text equalities narrowed in SQL (an index on `reference`); the calendar reads only events that can fall in the window; uid, feed and sender lookups go through SQL. |
+| 10 | A weekly 8 a.m. New York meeting moved to 7 a.m. after the clocks changed | Events keep their time zone; each occurrence is the same local clock time on its own date, whatever the machine's zone. |
+| 11 | Blender's default Cycles render failed on a build without OpenImageDenoise | Left to the scene, it renders without denoising and says so; asked to denoise, it says why it can't. Not checked against the image's Blender (it ships OIDN as far as known). |
+
 ### Crashes and dependencies (2026-11-21, from "how are bugs, crashes and security handled?")
 
 | Gap | Fix |

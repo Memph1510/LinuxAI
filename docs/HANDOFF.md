@@ -167,6 +167,14 @@ records and provenance, the core and mail never run as root (systemd does what n
 only), the journal never hands one step another's result, the AI's account emits no events, the human's agreements
 aren't overwritten, and a failed email is reported. Every review item is now fixed.
 
+**A second independent review (2026-11-30, on Drive under `60_Review`)** found eleven more, mostly where one step
+succeeds and the next fails: partial rate confirmations filed as matches, the human's terms lost once a document
+changed an agreement's status, mail counted as in when the core had none of it, actions run without a journal entry,
+interrupted programs run again after a restart, the mind and reach stopping when the core restarted, failed batches
+dropped, verbose commands stalling, searches missing old records, recurring events shifting at daylight-saving
+changes, and Blender renders failing without a denoiser. All fixed 2026-11-30 (CHECKLIST, "Second independent
+review"), each with a test that fails on the old code.
+
 **Unproven** (the biggest risks, in order):
 1. ~~The real Claude model has never run.~~ **Ran 2026-11-22** (issue #14): the request shape was accepted as
    written; a real `cortex` turn, a real background event and all 5 acceptance scenarios passed (TESTING.md).
