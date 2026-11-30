@@ -1419,3 +1419,149 @@ def test_tool_inputs_are_checked_before_anything_runs(env):
     assert ran == []
     out, err = tb.execute("run_command", {"command": "ls", "why": "x", "timeout": 5})
     assert not err and ran == ["ls"]
+
+
+def test_the_mind_keeps_work_until_a_turn_succeeds(tmp_path):
+    """Review 2026-11-30 #7: a failed batch emptied both queues with no retry. Now nothing is removed until its turn
+    completes, failures (before or during the model's turn) are retried with backoff, and what's pending survives a
+    restart of the mind."""
+    from linuxai.mind import Mind
+    turns, told = [], []
+    state = tmp_path / "mind.json"
+
+    class FakeAgent:
+        config = NS(effort="high")
+        toolbox = NS(outside_seen=False)
+        ok = False
+        last_error, last_error_transient = None, False
+
+        def reset(self):
+            pass
+
+        def turn(self, text):
+            turns.append(text)
+            self.last_error, self.last_error_transient = (None, False) if self.ok else ("API error 529: overloaded", True)
+            return self.ok
+
+    class FakeCore:
+        down = False
+
+        def request(self, op, **kw):
+            if self.down and op == "task":
+                raise OSError("core unreachable")  # fails before the model is called
+            if op == "tell":
+                told.append(kw["text"])
+            return {"ok": True, "found": [], "chain": [], "tree": []}
+
+    now = {"t": 0.0}
+    agent, core = FakeAgent(), FakeCore()
+    mind = Mind(agent, core, strategy="ladder", clock=lambda: now["t"], batch_secs=600, state=state)
+    mail = lambda n, c="other": {"id": n, "kind": "message.received", "data": {  # noqa: E731
+        "category": c, "from": "dana@x", "authenticated": True, "subject": f"m{n}", "message": f"obj:message/{n}", "facts": []}}
+    mind.on_event(mail(1))
+    mind.on_event(mail(2))
+    mind.on_event({"id": 3, "kind": "task.done", "data": {"task": "t1", "title": "Fuel report", "parent": None}})
+    now["t"] = 700
+    mind.tick()  # the model's turn fails
+    assert len(turns) == 2 and len(mind.mail_queue) == 2 and len(mind.reflect_queue) == 1, "kept, not dropped"
+    # A restart of the mind loses none of it, nor where it was in the event stream.
+    mind = Mind(agent, core, strategy="ladder", clock=lambda: now["t"], batch_secs=600, state=state)
+    assert (len(mind.mail_queue), len(mind.reflect_queue), mind.cursor) == (2, 1, 3)
+    mind.tick()
+    assert len(turns) == 2, "waits for the backoff before trying again"
+    # Next try: the core fails before the reflection reaches the model; the mail goes through.
+    agent.ok, core.down = True, True
+    now["t"] = mind.retry_at
+    mind.tick()
+    assert mind.mail_queue == [] and len(mind.reflect_queue) == 1
+    core.down = False
+    now["t"] = mind.retry_at
+    mind.tick()
+    assert mind.reflect_queue == [] and mind.queued_since is None and json.loads(state.read_text())["reflect"] == []
+    # An urgent email whose turn fails is kept and tried again; the human hears once if it keeps failing.
+    agent.ok = False
+    mind.on_event(mail(4, "load_offer"))
+    assert len(mind.redo) == 1
+    for _ in range(3):
+        now["t"] = mind.redo[0]["due"]
+        mind.tick()
+    assert len(mind.redo) == 1 and len(told) == 1 and "kept it and will keep trying" in told[0], told
+    agent.ok = True
+    now["t"] = mind.redo[0]["due"]
+    mind.tick()
+    assert mind.redo == [] and "m4" in turns[-1]
+
+
+def test_the_mind_and_reach_pick_up_after_a_core_restart(tmp_path):
+    """Review 2026-11-30 #6: when the core restarted, the mind and reach returned (and their units didn't restart them
+    after a clean exit). Now both reconnect and carry on from the last event they handled, gap-free and once each."""
+    import threading
+
+    from linuxai.cli import follow_core
+    from linuxai.core_client import Core
+    if not CORE_BIN.exists():
+        pytest.skip("build core first: cargo build --release")
+    sock, db = tmp_path / "core.sock", tmp_path / "core.db"
+
+    def start():
+        p = subprocess.Popen([str(CORE_BIN), "daemon", "--socket", str(sock), "--db", str(db), "--playbooks",
+                              str(tmp_path / "playbooks"), "--interval", "60"], stderr=subprocess.DEVNULL)
+        c = Core(str(sock))
+        for _ in range(100):
+            if c.available():
+                return p, c
+            time.sleep(0.1)
+        raise AssertionError("core didn't start")
+
+    def wait_for(cond, secs=30):
+        for _ in range(secs * 10):
+            if cond():
+                return True
+            time.sleep(0.1)
+        return False
+
+    proc, core = start()
+    # Catching up: everything after the given event, then the live ones, each once.
+    first = core.request("events", since=0, limit=0)["last"]
+    core.request("tell", text="a")
+    core.request("tell", text="b")
+    stream = core.follow(since=first)
+    got = [next(stream)["data"]["text"], next(stream)["data"]["text"]]
+    core.request("tell", text="c")
+    got.append(next(stream)["data"]["text"])
+    assert got == ["a", "b", "c"]
+
+    seen = []
+
+    class Recorder:
+        cursor = None
+
+        def on_event(self, ev):
+            if ev.get("kind") == "ai.tell":
+                seen.append(ev["data"]["text"])
+            if isinstance(ev.get("id"), int):
+                self.cursor = ev["id"]
+
+        def save(self):
+            pass
+
+    threading.Thread(target=follow_core, args=(Core(str(sock)), Recorder(), threading.Lock()), daemon=True).start()
+    out = tmp_path / "sent"
+    reach = subprocess.Popen([str(CORE_BIN), "reach", "--socket", str(sock)], stderr=subprocess.DEVNULL,
+                             env={**os.environ, "LINUXAI_NOTIFY_CMD": f"cat >> {out}; echo >> {out}",
+                                  "LINUXAI_REACH_CURSOR": str(tmp_path / "reach.cursor")})
+    try:
+        time.sleep(1.5)
+        core.request("tell", text="before the restart")
+        assert wait_for(lambda: "before the restart" in seen and out.exists() and "before the restart" in out.read_text())
+        proc.terminate()
+        proc.wait()
+        proc, core = start()
+        core.request("tell", text="after the restart")
+        assert wait_for(lambda: "after the restart" in seen), seen
+        assert wait_for(lambda: "after the restart" in out.read_text()), out.read_text()
+        assert seen.count("before the restart") == 1 and out.read_text().count("before the restart") == 1
+        assert reach.poll() is None, "reach is still running"
+    finally:
+        reach.terminate()
+        proc.terminate()

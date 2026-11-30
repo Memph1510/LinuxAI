@@ -29,10 +29,15 @@ impl Client {
         serde_json::from_str(&line).map_err(|e| std::io::Error::other(e.to_string()))
     }
 
-    /// Every event from now on, as they happen (blocks; ends if the core goes away).
-    pub fn follow(&self) -> std::io::Result<impl Iterator<Item = Value>> {
+    /// Every event from now on, as they happen (blocks; ends if the core goes away). With `since`, first every event
+    /// recorded after that id.
+    pub fn follow(&self, since: Option<i64>) -> std::io::Result<impl Iterator<Item = Value>> {
         let mut s = UnixStream::connect(&self.path)?;
-        writeln!(s, "{}", json!({"op": "follow"}))?;
+        let mut req = json!({"op": "follow"});
+        if let Some(n) = since {
+            req["since"] = json!(n);
+        }
+        writeln!(s, "{req}")?;
         let mut reader = BufReader::new(s);
         let mut first = String::new();
         reader.read_line(&mut first)?;

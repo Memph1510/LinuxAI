@@ -187,6 +187,8 @@ class Agent:
             self.system += MIND_SECTION
         self.messages: list[dict] = []
         self.usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        self.last_error: str | None = None
+        self.last_error_transient = False
         # The start of every request (tools, then system) stays byte-identical for the whole session, so it is
         # read from the cache: the tool set is fixed here, and the system prompt carries its own 1-hour cache
         # marker (events and replies often come more than 5 minutes apart). The conversation behind it is cached
@@ -359,7 +361,10 @@ class Agent:
         ui.out()
 
     # ---- the loop -----------------------------------------------------------------------------
-    def turn(self, intent: str, spoken: bool = False) -> None:
+    def turn(self, intent: str, spoken: bool = False) -> bool:
+        """One turn. False if it didn't complete: why is in `last_error`, and `last_error_transient` says whether
+        trying again later may work (review 2026-11-30 #7: background callers couldn't tell)."""
+        self.last_error, self.last_error_transient = None, False
         blocks = [{"type": "text", "text": self._context(intent)}, {"type": "text", "text": intent}]
         if spoken:
             blocks.append({"type": "text", "text": SPOKEN_NOTE})
@@ -367,19 +372,27 @@ class Agent:
         try:
             self._loop()
         except KeyboardInterrupt:
+            self.last_error = "interrupted"
             ui.out(ui.yellow("\n  ■ interrupted. Tell me what to do next."))
         except anthropic.AuthenticationError:
+            self.last_error = "no valid Anthropic credentials"
             ui.out(ui.red("  No valid Anthropic credentials. Set ANTHROPIC_API_KEY (or run `ant auth login`)."))
         except anthropic.RateLimitError:
+            self.last_error, self.last_error_transient = "rate limited by the API", True
             ui.out(ui.red("  Rate limited by the API; try again in a minute."))
         except anthropic.APIConnectionError:
+            self.last_error, self.last_error_transient = "couldn't reach the Anthropic API", True
             ui.out(ui.red("  Cannot reach the Anthropic API (network down?)."))
         except anthropic.APIStatusError as e:
-            ui.out(ui.red(f"  API error {e.status_code}: {e.message}"))
+            self.last_error = f"API error {e.status_code}: {e.message}"
+            self.last_error_transient = e.status_code >= 500 or e.status_code in (408, 409, 429)
+            ui.out(ui.red(f"  {self.last_error}"))
         except RuntimeError as e:
+            self.last_error, self.last_error_transient = str(e), True
             ui.out(ui.red(f"  {e}"))
         ui.out(ui.dim(f"  [tokens in {self.usage['input']:,} (from cache {self.usage['cache_read']:,}, "
                       f"written to cache {self.usage['cache_write']:,}) · out {self.usage['output']:,}]"))
+        return self.last_error is None
 
     def _loop(self) -> None:
         while True:

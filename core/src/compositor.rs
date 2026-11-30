@@ -296,7 +296,7 @@ impl Organ {
         let core = Client::new(core.path.clone());
         let me = self.clone();
         std::thread::spawn(move || loop {
-            if let Ok(events) = core.follow() {
+            if let Ok(events) = core.follow(None) {
                 for ev in events {
                     match ev["kind"].as_str() {
                         Some("power.unplugged") => { me.handle(&json!({"op": "effects", "on": false})); }

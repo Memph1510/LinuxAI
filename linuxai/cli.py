@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import __version__, ui
 from .config import Config
@@ -348,33 +349,69 @@ def mind(config: Config) -> None:
     memory = Memory(config)
     toolbox = Toolbox(config, memory, core=core, mind=True, browser=shared_browser(core), screen=shared_screen(core))
     agent = Agent(config, memory, toolbox)
-    print("linuxai mind: connected to the core", flush=True)
 
     import threading
 
     from .mind import Mind
 
-    mind_ = Mind(agent, core)
+    state = Path(os.environ.get("LINUXAI_MIND_STATE") or
+                 Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "linuxai" / "mind.json")
+    mind_ = Mind(agent, core, state=state)
     lock = threading.Lock()
 
     def tick_now_and_then() -> None:  # what's batched gets handled even when nothing new arrives
         while True:
             time.sleep(10)
-            with lock:
-                mind_.tick()
+            try:
+                with lock:
+                    mind_.tick()
+            except Exception as e:  # noqa: BLE001 - the timer keeps going (review 2026-11-30 #7); the work is kept
+                print(f"linuxai mind: timer: {e}", flush=True)
 
     threading.Thread(target=tick_now_and_then, daemon=True).start()
     print(f"linuxai mind: thinking strategy {mind_.strategy}", flush=True)
-    with lock:
-        for w in core.request("waiting").get("plans", []):
-            if w["status"] == "needs_thought":
-                mind_.judge(w["plan_id"], w["plan"], (w.get("wait") or {}).get("note", ""), w)
-        for t in core.request("tasks").get("needs_plan", []):
-            mind_.plan_task({"task": t["id"], "title": t["title"], "category": t.get("category"), "context": t.get("context"),
-                             "playbooks": core.request("playbook", category=t.get("category") or "general").get("chain")})
-    for ev in core.follow():
-        with lock:
-            mind_.on_event(ev)
+    follow_core(core, mind_, lock)
+
+
+def follow_core(core: Any, mind_: Any, lock: Any, forever: bool = True) -> None:
+    """Hand the mind every event, for good: when the core restarts (its stream ends, or the socket goes away) wait and
+    reconnect, picking up after the last event handled (review 2026-11-30 #6: the mind used to exit there, and its
+    unit didn't restart it after a clean exit)."""
+    import time
+
+    pause = 1.0
+    while True:
+        try:
+            while not core.available():
+                time.sleep(pause)
+                pause = min(pause * 2, 60.0)
+            with lock:
+                if mind_.cursor is None:
+                    # First start: what's waiting now, then everything new.
+                    mind_.cursor = core.request("events", since=0, limit=0).get("last", 0)
+                    # As events, so a turn that fails is kept and tried again like any other.
+                    for w in core.request("waiting").get("plans", []):
+                        if w["status"] == "needs_thought":
+                            mind_.on_event({"kind": "plan.needs_thought", "data": w})
+                    for t in core.request("tasks").get("needs_plan", []):
+                        mind_.on_event({"kind": "task.needs_plan", "data": {
+                            "task": t["id"], "title": t["title"], "category": t.get("category"), "context": t.get("context"),
+                            "playbooks": core.request("playbook", category=t.get("category") or "general").get("chain")}})
+                    mind_.save()
+            print("linuxai mind: connected to the core", flush=True)
+            for ev in core.follow(since=mind_.cursor):
+                pause = 1.0
+                with lock:
+                    mind_.on_event(ev)
+            print("linuxai mind: the core went away; reconnecting", flush=True)
+        except (OSError, ValueError) as e:
+            print(f"linuxai mind: lost the core ({e}); reconnecting", flush=True)
+        except Exception as e:  # noqa: BLE001 - a core error (CoreError) on a request: try again
+            print(f"linuxai mind: {e}; reconnecting", flush=True)
+        if not forever:
+            return
+        time.sleep(pause)
+        pause = min(pause * 2, 60.0)
 
 
 def load_env(config: Config) -> None:
