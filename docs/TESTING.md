@@ -40,8 +40,10 @@ doesn't pick it up. Pass it to a command explicitly, without printing it:
   either stream finishes; a stuck one is stopped with its children; a search finds a record older than 5,000 newer
   ones; reminders skip 6,000 past events; a weekly New York meeting keeps 8 a.m. across fall and spring changes; a
   Blender without OpenImageDenoise renders (with a stand-in `bpy`: no Blender here).
-- **Boot test:** one more check: restart only the core, then a message and an approval request still reach the
-  human (the review's suggestion for #6).
+- **Boot test: 44/44** at `754038f`, with one more check: restart only the core, then a message and an approval
+  request still reach the human (the review's suggestion for #6). The first run failed one check that wasn't this
+  change's: Arch's `quickshell` had been built against Qt 6.12.0 while Qt was 6.12.1, and warned it "is likely to
+  cause crashes". The ISO build now rebuilds Quickshell against the image's Qt (the owner's choice).
 - **Not run:** Blender itself (not installed here; the review saw the denoiser failure on its machine); the real
   model (no cost spent on this round); real hardware.
 

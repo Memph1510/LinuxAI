@@ -173,7 +173,8 @@ changed an agreement's status, mail counted as in when the core had none of it, 
 interrupted programs run again after a restart, the mind and reach stopping when the core restarted, failed batches
 dropped, verbose commands stalling, searches missing old records, recurring events shifting at daylight-saving
 changes, and Blender renders failing without a denoiser. All fixed 2026-11-30 (CHECKLIST, "Second independent
-review"), each with a test that fails on the old code.
+review"), each with a test that fails on the old code. The ISO build now rebuilds Quickshell from Arch's PKGBUILD
+(pinned commit) against the Qt it ships: Arch's binary had lagged a Qt update and warned it could crash.
 
 **Unproven** (the biggest risks, in order):
 1. ~~The real Claude model has never run.~~ **Ran 2026-11-22** (issue #14): the request shape was accepted as
