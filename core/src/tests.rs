@@ -1787,3 +1787,39 @@ fn the_human_s_terms_and_documents_survive_a_confirmed_or_disputed_status() {
         assert_eq!(a["confirmed_by_human"], true);
     }
 }
+
+#[test]
+fn a_search_finds_an_old_record_and_reminders_skip_the_past() {
+    // Review 2026-11-30 #9: one bill followed by 5,000 newer ones; a lookup by the first bill's reference found nothing.
+    let (c, _fake) = core();
+    c.mem.put_object("bill", None, &json!({"reference": "INV-0001", "amount_cents": 100}));
+    for i in 0..5000 {
+        c.mem.put_object("bill", None, &json!({"reference": format!("INV-N{i}"), "amount_cents": 200}));
+    }
+    let find = |spec: Value| c.submit(&json!({"plan": "look", "steps": [{"let": "x", "find": spec}, {"tell": "{$x}"}]}), "human");
+    let r = find(json!({"type": "bill", "where": {"reference": "inv-0001"}}));
+    assert_eq!(r["result"]["status"], "done", "{r}");
+    let told = c.mem.events_since(0, 100000).into_iter().filter(|e| e["kind"] == "ai.tell").last().unwrap();
+    assert!(told["data"]["text"].as_str().unwrap().contains("INV-0001"), "{told}");
+    // Filters that aren't plain text still apply after the SQL narrowing, and the limit counts matches only.
+    let t = std::time::Instant::now();
+    let r = find(json!({"type": "bill", "where": {"amount_cents": ["<", 150]}, "pick": "oldest"}));
+    assert_eq!(r["result"]["status"], "done", "{r}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+
+    // Calendar: 6,000 past events and one coming up. The reminder for it comes, and the tick reads only what can
+    // fall in its window.
+    let past = crate::memory::now() - 30.0 * 86400.0;
+    for i in 0..6000 {
+        c.mem.put_object("event", None, &json!({"title": format!("old {i}"), "start": past + i as f64, "end": past + i as f64 + 3600.0, "status": "confirmed"}));
+    }
+    let soon = crate::memory::now() + 300.0;
+    c.mem.put_object("event", None, &json!({"title": "Dispatch call", "start": soon, "end": soon + 1800.0, "status": "confirmed"}));
+    for i in 0..10 {
+        c.mem.put_object("event", None, &json!({"title": format!("newer {i}"), "start": past, "end": past + 60.0, "status": "confirmed"}));
+    }
+    let t = std::time::Instant::now();
+    let agenda = crate::calendar::agenda(&c.mem, crate::memory::now(), crate::memory::now() + 900.0);
+    assert_eq!(agenda.iter().map(|e| e["title"].as_str().unwrap()).collect::<Vec<_>>(), vec!["Dispatch call"]);
+    assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+}

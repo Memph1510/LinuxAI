@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS mandates(id INTEGER PRIMARY KEY, verb TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY, type TEXT NOT NULL, handle TEXT, fields TEXT NOT NULL,
                                     created REAL NOT NULL, updated REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS objects_type ON objects(type, created);
+CREATE INDEX IF NOT EXISTS objects_reference ON objects(type, lower(json_extract(fields, '$.reference')));
 CREATE INDEX IF NOT EXISTS plans_status ON plans(status);
 CREATE TABLE IF NOT EXISTS saved   (name TEXT PRIMARY KEY, body TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks   (id TEXT PRIMARY KEY, parent TEXT, status TEXT NOT NULL, body TEXT NOT NULL,
@@ -350,18 +351,50 @@ impl Memory {
         if self.write_failures().0 > before { Err(self.write_failures().1) } else { Ok(id) }
     }
 
-    /// The objects of a type with this exact handle (a stable key, e.g. an email's), however old.
-    pub fn objects_by_handle(&self, typ: &str, handle: &str) -> Vec<Value> {
+    /// Objects of a type that meet `cond` (SQL over `fields`, written by the core, never from a request; `args` bind
+    /// its `?`s) and then `keep`, newest first (or oldest), stopping once `limit` are found. Filtering comes before
+    /// the limit, so an old record is found however many newer ones there are (review 2026-11-30 #9). `keep` must not
+    /// use the memory (the database is held while it runs).
+    pub fn objects_query(&self, typ: &str, cond: &str, args: Vec<rusqlite::types::Value>, newest_first: bool,
+                         limit: Option<usize>, mut keep: impl FnMut(&Value) -> bool) -> Vec<Value> {
         let db = self.c();
-        let Ok(mut st) = db.prepare("SELECT id, type, fields FROM objects WHERE type=?1 AND handle=?2 ORDER BY created DESC") else { return vec![] };
-        st.query_map(params![typ, handle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-            .map(|rows| rows.flatten().map(|(id, t, f)| {
-                let mut v: Value = serde_json::from_str(&f).unwrap_or(json!({}));
-                v["id"] = json!(id);
-                v["type"] = json!(t);
-                v
-            }).collect())
-            .unwrap_or_default()
+        let sql = format!("SELECT id, handle, fields, created FROM objects WHERE type=? {}{} ORDER BY created {}",
+                          if cond.is_empty() { "" } else { "AND " }, cond, if newest_first { "DESC" } else { "ASC" });
+        let Ok(mut st) = db.prepare(&sql) else { return vec![] };
+        let mut all = vec![rusqlite::types::Value::Text(typ.to_string())];
+        all.extend(args);
+        let Ok(rows) = st.query_map(rusqlite::params_from_iter(all), |r| {
+            let f: String = r.get(2)?;
+            let mut v = serde_json::from_str::<Value>(&f).unwrap_or(json!({}));
+            if let Value::Object(m) = &mut v {
+                m.insert("id".into(), Value::String(r.get(0)?));
+                m.insert("type".into(), Value::String(typ.to_string()));
+                if let Some(h) = r.get::<_, Option<String>>(1)? {
+                    m.insert("handle".into(), Value::String(h));
+                }
+                m.insert("created".into(), json!(r.get::<_, f64>(3)?));
+            }
+            Ok(v)
+        }) else { return vec![] };
+        let mut out = vec![];
+        for v in rows.flatten() {
+            if keep(&v) {
+                out.push(v);
+                if limit.map(|n| out.len() >= n).unwrap_or(false) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Objects of a type whose `field` is exactly `value` (a text field such as an id from outside), newest first.
+    pub fn objects_with(&self, typ: &str, field: &str, value: &str, limit: Option<usize>) -> Vec<Value> {
+        if !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return vec![];
+        }
+        self.objects_query(typ, &format!("json_extract(fields, '$.{field}') = ?"), vec![value.to_string().into()], true, limit,
+                           |o| o[field] == value)
     }
 
     /// Objects of a type, newest first. Field filtering happens in the engine.

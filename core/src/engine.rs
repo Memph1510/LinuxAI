@@ -388,29 +388,35 @@ fn find(spec: &Value, vars: &Map<String, Value>, ctx: &Ctx) -> Result<Value, Str
         spec["where"] = w;
     }
     let typ = spec.get("type").and_then(Value::as_str).ok_or("find needs a type")?;
-    // An exact handle (a stable key) is looked up directly, however old the record.
-    let mut items = match spec.get("handle").and_then(Value::as_str) {
-        Some(h) => ctx.mem.objects_by_handle(typ, h),
-        None => ctx.mem.objects_of(typ, 5000),
+    let from = spec.get("from").and_then(Value::as_str).map(|f| f.trim_start_matches('@').to_lowercase());
+    let w = spec.get("where").and_then(Value::as_object).cloned().unwrap_or_default();
+    let keep = |o: &Value| {
+        from.as_ref().map(|f| ["from", "handle", "org"].iter().any(|k| {
+            o.get(*k).map(|v| display(v).trim_start_matches('@').to_lowercase() == *f).unwrap_or(false)
+        })).unwrap_or(true) && where_matches(o, &w)
     };
-    if let Some(from) = spec.get("from").and_then(Value::as_str) {
-        let f = from.trim_start_matches('@').to_lowercase();
-        items.retain(|o| {
-            ["from", "handle", "org"].iter().any(|k| {
-                o.get(*k).map(|v| display(v).trim_start_matches('@').to_lowercase() == f).unwrap_or(false)
-            })
-        });
+    let pick = spec.get("pick").and_then(Value::as_str);
+    let limit = if pick.is_some() { Some(1) } else { spec.get("last").and_then(Value::as_u64).map(|n| n as usize) };
+    // Filtered before the limit, however old the match (review 2026-11-30 #9: a lookup by a unique reference missed a
+    // record older than the newest 5,000). A field asked to equal some text is narrowed in SQL first: text that isn't a
+    // number equals only text the same apart from ASCII case, which SQL's lower() matches exactly.
+    let (mut cond, mut args): (Vec<String>, Vec<rusqlite::types::Value>) = (vec![], vec![]);
+    if let Some(h) = spec.get("handle").and_then(Value::as_str) {
+        cond.push("handle = ?".into());
+        args.push(h.to_string().into());
     }
-    if let Some(Value::Object(w)) = spec.get("where") {
-        items.retain(|o| where_matches(o, w));
+    for (k, want) in &w {
+        if let Some(t) = want.as_str().filter(|t| to_num(&json!(t)).is_none()) {
+            // id, type, handle and created are the record's columns, not its fields.
+            if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !["id", "type", "handle", "created"].contains(&k.as_str()) {
+                cond.push(format!("lower(json_extract(fields, '$.{k}')) = lower(?)"));
+                args.push(t.to_string().into());
+            }
+        }
     }
-    match spec.get("pick").and_then(Value::as_str) {
-        Some("newest") => return Ok(items.first().cloned().unwrap_or(Value::Null)),
-        Some("oldest") => return Ok(items.last().cloned().unwrap_or(Value::Null)),
-        _ => {}
-    }
-    if let Some(n) = spec.get("last").and_then(Value::as_u64) {
-        items.truncate(n as usize);
+    let items = ctx.mem.objects_query(typ, &cond.join(" AND "), args, pick != Some("oldest"), limit, keep);
+    if pick.is_some() {
+        return Ok(items.into_iter().next().unwrap_or(Value::Null));
     }
     Ok(Value::Array(items))
 }

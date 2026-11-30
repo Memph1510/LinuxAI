@@ -617,7 +617,7 @@ impl Core {
         }
         self.mem.patch_object(id, &json!({"verdict": verdict, "evidence": evidence, "verdict_note": req["note"], "verdict_at": crate::memory::now()}));
         if let Some(sender) = fact["source"]["from"].as_str().filter(|s| s.contains('@')) {
-            if let Some(c) = self.mem.objects_of("correspondent", 2000).into_iter().find(|c| c["address"] == sender) {
+            if let Some(c) = self.mem.objects_with("correspondent", "address", sender, Some(1)).into_iter().next() {
                 let cid = c["id"].as_str().unwrap_or("").to_string();
                 self.mem.patch_object(&cid, &json!({verdict: c[verdict].as_i64().unwrap_or(0) + 1}));
             }

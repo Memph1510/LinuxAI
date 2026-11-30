@@ -1565,3 +1565,40 @@ def test_the_mind_and_reach_pick_up_after_a_core_restart(tmp_path):
     finally:
         reach.terminate()
         proc.terminate()
+
+
+def test_blender_renders_without_a_denoiser_it_lacks(monkeypatch):
+    """Review 2026-11-30 #11: on a Blender built without OpenImageDenoise the default Cycles render failed. Left to the
+    scene, it now renders without denoising and says so; asked for explicitly, it says why it can't."""
+    import importlib.util
+    import types
+    rendered = []
+    scene = NS(camera=object(), frame_set=lambda f: None,
+               render=NS(engine="CYCLES", resolution_x=160, resolution_y=90, resolution_percentage=100, filepath="",
+                         image_settings=NS(file_format="PNG")),
+               cycles=NS(use_denoising=True, denoiser="OPENIMAGEDENOISE", device="CPU", samples=4))
+
+    def do_render(write_still):
+        if scene.cycles.use_denoising:
+            raise RuntimeError("build has no OpenImageDenoise support")
+        rendered.append(True)
+
+    bpy = types.SimpleNamespace(context=NS(scene=scene), app=NS(build_options=NS(openimagedenoise=False)),
+                                ops=NS(render=NS(render=do_render)), data=NS(), types=NS(Operator=object))
+    monkeypatch.setitem(sys.modules, "bpy", bpy)
+    monkeypatch.setitem(sys.modules, "mathutils", types.SimpleNamespace(Vector=tuple, Euler=tuple, Matrix=tuple))
+    path = Path(__file__).resolve().parents[1] / "image/airootfs/usr/share/linuxai/blender/linuxai_blender.py"
+    spec = importlib.util.spec_from_file_location("linuxai_blender_under_test", path)
+    lb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lb)
+    monkeypatch.setattr(lb, "picture_check", lambda p: {"verdict": "ok"})
+    r = lb.render("/tmp/x.png", samples=4, engine=None)
+    assert rendered and "without denoising" in r["note"] and scene.cycles.use_denoising is True, "the scene's own setting is kept"
+    with pytest.raises(lb.OpError, match="no OpenImageDenoise"):
+        lb.render("/tmp/x.png", denoise=True)
+    # A Blender that has it denoises as asked.
+    bpy.app.build_options.openimagedenoise = True
+    rendered.clear()
+    with pytest.raises(RuntimeError):
+        lb.render("/tmp/x.png")  # (the stand-in only renders undenoised)
+    assert lb.denoiser_missing(scene) is False

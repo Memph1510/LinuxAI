@@ -17,7 +17,7 @@
 
 use crate::engine::Bus;
 use crate::memory::Memory;
-use chrono::{Datelike, Duration as CDur, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc, Weekday};
+use chrono::{Datelike, Duration as CDur, Local, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use serde_json::{json, Value};
 
 pub fn now() -> f64 {
@@ -142,6 +142,13 @@ pub fn parse_ics(text: &str) -> (String, Vec<Value>) {
                     "DTSTART" => if let Some((t, d)) = ics_time(&value, &params) {
                         e.insert("start".into(), json!(t));
                         e.insert("all_day".into(), json!(d));
+                        // The zone it repeats in: its TZID, or UTC; floating and all-day times are the machine's own.
+                        let tzid = params.iter().find(|(k, _)| k == "TZID").map(|(_, v)| v.clone()).filter(|z| z.parse::<chrono_tz::Tz>().is_ok());
+                        if let Some(z) = tzid.filter(|_| !d && !value.trim().ends_with('Z')) {
+                            e.insert("tz".into(), json!(z));
+                        } else if !d && value.trim().ends_with('Z') {
+                            e.insert("tz".into(), json!("UTC"));
+                        }
                     },
                     "DTEND" => if let Some((t, _)) = ics_time(&value, &params) { e.insert("end".into(), json!(t)); },
                     "DURATION" => if let Some(s) = duration_secs(&value) { e.insert("duration".into(), json!(s)); },
@@ -204,52 +211,94 @@ pub fn occurrences(ev: &Value, from: f64, to: f64) -> Vec<f64> {
     let days: Vec<Weekday> = parts.get("BYDAY").map(|d| d.split(',').filter_map(|x| match x.trim_start_matches(|c: char| c == '-' || c == '+' || c.is_ascii_digit()) {
         "MO" => Some(Weekday::Mon), "TU" => Some(Weekday::Tue), "WE" => Some(Weekday::Wed), "TH" => Some(Weekday::Thu),
         "FR" => Some(Weekday::Fri), "SA" => Some(Weekday::Sat), "SU" => Some(Weekday::Sun), _ => None }).collect()).unwrap_or_default();
-    let Some(first) = Local.timestamp_opt(start as i64, 0).single() else { return vec![] };
-    let mut out = Vec::new();
-    let mut made = 0usize;
-    let push = |t: f64, out: &mut Vec<f64>, made: &mut usize| -> bool {
-        if until.map(|u| t > u).unwrap_or(false) || count.map(|c| *made >= c).unwrap_or(false) || t >= to {
-            return false;
-        }
-        *made += 1;
-        if t + len.max(1.0) > from {
-            out.push(t);
-        }
-        true
-    };
-    for step in 0..2000i64 {
-        let n = step * interval;
-        let base = match freq.as_str() {
-            "DAILY" => first + CDur::days(n),
-            "WEEKLY" => first + CDur::weeks(n),
-            "MONTHLY" => match first.date_naive().checked_add_months(chrono::Months::new(n as u32)) {
-                Some(d) => match Local.from_local_datetime(&d.and_hms_opt(first.hour(), first.minute(), first.second()).unwrap()).earliest() { Some(x) => x, None => continue },
-                None => break,
-            },
-            "YEARLY" => match first.with_year(first.year() + n as i32) { Some(x) => x, None => continue },
-            _ => return if start < to && start + len.max(1.0) > from { vec![start] } else { vec![] },
+    // Each occurrence is the same clock time on its own date, in the event's time zone: adding elapsed days moved a
+    // weekly 8 a.m. New York meeting to 7 a.m. after the clocks changed (review 2026-11-30 #10).
+    let r = Rule { start, len, from, to, freq, interval, count, until, days };
+    match ev["tz"].as_str() {
+        Some("UTC") => r.expand(&Utc),
+        Some(z) => match z.parse::<chrono_tz::Tz>() {
+            Ok(tz) => r.expand(&tz),
+            Err(_) => r.expand(&Local),
+        },
+        None => r.expand(&Local),
+    }
+}
+
+struct Rule {
+    start: f64,
+    len: f64,
+    from: f64,
+    to: f64,
+    freq: String,
+    interval: i64,
+    count: Option<usize>,
+    until: Option<f64>,
+    days: Vec<Weekday>,
+}
+
+impl Rule {
+    fn expand<Z: TimeZone>(&self, tz: &Z) -> Vec<f64> {
+        let (start, len, from, to) = (self.start, self.len, self.from, self.to);
+        let Some(first) = tz.timestamp_opt(start as i64, 0).single() else { return vec![] };
+        let (day0, clock) = (first.date_naive(), first.time());
+        // The moment a date's clock time is, there; in a spring-forward gap, the hour after.
+        let at = |d: NaiveDate| -> Option<f64> {
+            let n = d.and_time(clock);
+            tz.from_local_datetime(&n).earliest().or_else(|| tz.from_local_datetime(&(n + CDur::hours(1))).earliest())
+                .map(|t| t.timestamp() as f64)
         };
-        if freq == "WEEKLY" && !days.is_empty() {
-            // Every listed day of this week (weeks start on Monday), not before the first one.
-            let monday = base - CDur::days(base.weekday().num_days_from_monday() as i64);
-            let mut week: Vec<f64> = days.iter().map(|d| (monday + CDur::days(d.num_days_from_monday() as i64)).timestamp() as f64)
-                .filter(|t| *t >= start).collect();
-            week.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let mut go = true;
-            for t in week {
+        let mut out = Vec::new();
+        let mut made = 0usize;
+        let push = |t: f64, out: &mut Vec<f64>, made: &mut usize| -> bool {
+            if self.until.map(|u| t > u).unwrap_or(false) || self.count.map(|c| *made >= c).unwrap_or(false) || t >= to {
+                return false;
+            }
+            *made += 1;
+            if t + len.max(1.0) > from {
+                out.push(t);
+            }
+            true
+        };
+        for step in 0..2000i64 {
+            let n = step * self.interval;
+            let date = match self.freq.as_str() {
+                "DAILY" => day0 + CDur::days(n),
+                "WEEKLY" => day0 + CDur::weeks(n),
+                "MONTHLY" => match day0.checked_add_months(chrono::Months::new(n as u32)) {
+                    Some(d) => d,
+                    None => break,
+                },
+                "YEARLY" => match day0.with_year(day0.year() + n as i32) {
+                    Some(d) => d,
+                    None => continue,
+                },
+                _ => return if start < to && start + len.max(1.0) > from { vec![start] } else { vec![] },
+            };
+            if self.freq == "WEEKLY" && !self.days.is_empty() {
+                // Every listed day of this week (weeks start on Monday), not before the first one.
+                let monday = date - CDur::days(date.weekday().num_days_from_monday() as i64);
+                let mut week: Vec<f64> = self.days.iter().filter_map(|d| at(monday + CDur::days(d.num_days_from_monday() as i64)))
+                    .filter(|t| *t >= start).collect();
+                week.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mut go = true;
+                for t in week {
+                    if !push(t, &mut out, &mut made) {
+                        go = false;
+                        break;
+                    }
+                }
+                if !go {
+                    break;
+                }
+            } else {
+                let Some(t) = at(date) else { continue };
                 if !push(t, &mut out, &mut made) {
-                    go = false;
                     break;
                 }
             }
-            if !go {
-                break;
-            }
-        } else if !push(base.timestamp() as f64, &mut out, &mut made) {
-            break;
         }
+        out
     }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -259,7 +308,12 @@ pub fn occurrences(ev: &Value, from: f64, to: f64) -> Vec<f64> {
 /// Events (each occurrence of a repeating one) in [from, to), earliest first; cancelled ones left out.
 pub fn agenda(mem: &Memory, from: f64, to: f64) -> Vec<Value> {
     let mut out = Vec::new();
-    for e in mem.objects_of("event", 5000) {
+    // Only what can fall in the window: repeating events, and single ones that overlap it (review 2026-11-30 #9: every
+    // tick parsed up to 5,000 events, past ones included, and missed any older than that).
+    let cond = "COALESCE(json_extract(fields, '$.status'), '') != 'cancelled' AND (COALESCE(json_extract(fields, '$.rrule'), '') != '' \
+                OR (json_extract(fields, '$.start') < ? AND MAX(COALESCE(json_extract(fields, '$.end'), json_extract(fields, '$.start')), \
+                json_extract(fields, '$.start') + 1) > ?))";
+    for e in mem.objects_query("event", cond, vec![to.into(), from.into()], true, None, |_| true) {
         if e["status"] == "cancelled" {
             continue;
         }
@@ -303,7 +357,7 @@ pub fn add(mem: &Memory, bus: &Bus, ev: &Value, by: &str) -> Result<Value, Strin
     let clash = conflicts(mem, start, end, None);
     let fields = json!({"title": title, "start": start, "end": end, "all_day": ev["all_day"] == true,
         "where": ev["where"], "notes": ev["notes"], "status": "confirmed", "by": by, "from_invite": ev["from_invite"],
-        "rrule": ev["rrule"], "uid": ev["uid"]});
+        "rrule": ev["rrule"], "tz": ev["tz"], "uid": ev["uid"]});
     let id = mem.put_object("event", ev["uid"].as_str(), &fields);
     bus.emit(mem, "calendar.added", json!({"id": id, "title": title, "when": when(start, ev["all_day"] == true), "by": by, "conflicts": clash}));
     Ok(json!({"ok": true, "id": id, "when": when(start, false), "conflicts": clash}))
@@ -402,7 +456,7 @@ pub fn free(mem: &Memory, from: f64, to: f64, minutes: f64, day_start: u32, day_
 // ---------------------------------------------------------------------------------------------
 
 fn find_by(mem: &Memory, typ: &str, key: &str, value: &str) -> Option<Value> {
-    mem.objects_of(typ, 5000).into_iter().find(|o| o[key] == value)
+    mem.objects_with(typ, key, value, Some(1)).into_iter().next()
 }
 
 /// An .ics from outside. As an invitation (`kind: "invite"`, or METHOD:REQUEST/CANCEL): pending invites, never
@@ -469,7 +523,7 @@ pub fn import(mem: &Memory, bus: &Bus, ics: &str, kind: &str, source: &Value) ->
             None => { mem.put_object("event", Some(&uid), &fields); added += 1; }
         }
     }
-    for old in mem.objects_of("event", 5000).into_iter().filter(|o| o["feed"] == feed.as_str() && o["status"] != "cancelled") {
+    for old in mem.objects_with("event", "feed", &feed, None).into_iter().filter(|o| o["status"] != "cancelled") {
         if !seen.contains(old["uid"].as_str().unwrap_or("")) {
             mem.patch_object(old["id"].as_str().unwrap_or(""), &json!({"status": "cancelled"}));
         }
@@ -495,7 +549,7 @@ pub fn answer_invite(mem: &Memory, bus: &Bus, id: &str, answer: &str, by: &str) 
     let mut out = json!({"ok": true, "answer": answer});
     if answer != "declined" {
         let ev = json!({"title": inv["title"], "start": inv["start"], "end": inv["end"], "all_day": inv["all_day"],
-            "where": inv["where"], "notes": inv["notes"], "rrule": inv["rrule"], "uid": inv["uid"], "from_invite": id});
+            "where": inv["where"], "notes": inv["notes"], "rrule": inv["rrule"], "tz": inv["tz"], "uid": inv["uid"], "from_invite": id});
         out["event"] = add(mem, bus, &ev, by)?;
     }
     bus.emit(mem, "calendar.invite_answered", json!({"id": id, "title": inv["title"], "answer": answer, "by": by}));
@@ -606,6 +660,27 @@ mod tests {
         assert_eq!(occurrences(&daily, start - 1.0, start + 30.0 * 86400.0).len(), 4);
         // A window in the middle sees only what falls inside it.
         assert_eq!(occurrences(&weekly, start + 3.0 * 86400.0, start + 8.0 * 86400.0).len(), 1);
+    }
+
+    #[test]
+    fn a_repeating_event_keeps_its_clock_time_across_daylight_saving() {
+        // Review 2026-11-30 #10: a weekly 8 a.m. New York meeting from October 26, 2026 came out at 7 a.m. on
+        // November 2 (the clocks changed on November 1). The machine here may be in any zone (CI: UTC).
+        let ny: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let clock = |t: f64| ny.timestamp_opt(t as i64, 0).unwrap().format("%m-%d %H:%M").to_string();
+        for (dtstart, want) in [("20261026T080000", ["10-26 08:00", "11-02 08:00", "11-09 08:00"]),  // fall back
+                                ("20270308T080000", ["03-08 08:00", "03-15 08:00", "03-22 08:00"])] { // spring forward
+            let ics = format!("BEGIN:VEVENT\nUID:w\nDTSTART;TZID=America/New_York:{dtstart}\nDURATION:PT1H\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n");
+            let (_, ev) = parse_ics(&ics);
+            assert_eq!(ev[0]["tz"], "America/New_York");
+            let start = ev[0]["start"].as_f64().unwrap();
+            let got: Vec<String> = occurrences(&ev[0], start - 1.0, start + 30.0 * 86400.0).into_iter().map(clock).collect();
+            assert_eq!(got, want);
+        }
+        // A UTC one stays on UTC, whatever New York does.
+        let (_, ev) = parse_ics("BEGIN:VEVENT\nUID:u\nDTSTART:20261026T120000Z\nRRULE:FREQ=DAILY;COUNT=10\nEND:VEVENT\n");
+        let start = ev[0]["start"].as_f64().unwrap();
+        assert!(occurrences(&ev[0], start - 1.0, start + 20.0 * 86400.0).iter().all(|t| (t - start) % 86400.0 == 0.0));
     }
 
     #[test]
