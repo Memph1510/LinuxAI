@@ -322,7 +322,7 @@ fn a_crash_mid_plan_resumes_without_repeating_actions() {
         ex.approved = true;
         ex.counter = 0;
         let key = format!("{}:1", ex.id);
-        let j = mem.journal_begin(&ex.id, &key, "set", &json!({"what": "power.profile", "to": "A"}), "set A");
+        let j = mem.journal_begin(&ex.id, &key, "set", &json!({"what": "power.profile", "to": "A"}), "set A").unwrap();
         mem.journal_end(j, "done", "{}");
         mem.save_plan(&ex.id, &ex.name, &ex.source, "running", &serde_json::to_value(&ex).unwrap());
     }
@@ -1581,7 +1581,7 @@ fn after_a_restart_a_different_step_never_inherits_an_earlier_result() {
     // The same plan again, paused for approval; meanwhile its journal shows another action done at that position.
     let id2 = c.submit(&plan, "ai")["result"]["plan_id"].as_str().unwrap().to_string();
     let other = json!({"to": "dana@example.com", "subject": "x"});
-    let j = c.mem.journal_begin(&id2, &format!("{id2}:{pos}"), "send_email", &other, "send an email");
+    let j = c.mem.journal_begin(&id2, &format!("{id2}:{pos}"), "send_email", &other, "send an email").unwrap();
     c.mem.journal_end(j, "done", "{\"id\": \"m1\"}");
     let r = c.handle(&json!({"op": "answer", "source": "human", "plan_id": id2, "text": "yes"}));
     assert_eq!(r["result"]["status"], "failed", "it stops instead of taking the email's result: {r}");
@@ -1687,4 +1687,54 @@ fn acting_on_a_web_page_goes_through_the_humans_trust_per_site() {
     assert!(c.mem.mandates().contains(&("browse".to_string(), "https://dat.com".to_string())), "the site is trusted now");
     assert_eq!(c.submit(&plan("https://dat.com"), "ai")["result"]["status"], "done");
     assert_eq!(c.submit(&plan("https://evil.example"), "ai")["result"]["status"], "waiting:answer", "another site still asks");
+}
+
+#[test]
+fn no_action_runs_without_its_start_record() {
+    // Review 2026-11-30 #4: with the database refusing writes, the action ran anyway and left no journal entry, so a
+    // retry could do it again. Now the action needs its durable start record first.
+    let (c, fake) = core();
+    c.mem.refuse_writes();
+    let r = c.submit(&json!({"plan": "p", "steps": [{"do": "run", "program": "true"}]}), "human");
+    assert!(calls(&fake).is_empty(), "the handler must not be called: {r}");
+    assert!(r.to_string().contains("couldn't record") || r["ok"] == false, "{r}");
+}
+
+#[test]
+fn an_interrupted_program_is_not_run_again_after_a_restart() {
+    // Review 2026-11-30 #5: recovery reissued a `run` that was cut off (started, outcome unknown). A program may have
+    // done its work already; only actions that are harmless to repeat are repeated.
+    let dir = std::env::temp_dir().join(format!("linuxai-replay-{}", std::process::id()));
+    let db = dir.join("core.db");
+    let _ = std::fs::remove_dir_all(&dir);
+    let plan = json!({"plan": "update", "steps": [{"do": "run", "program": "pacman", "args": ["-Syu"]}]});
+    {
+        let mem = Memory::open(&db).unwrap();
+        let mut ex = engine::new_exec(&plan, "human");
+        ex.approved = true;
+        ex.counter = 0;
+        mem.journal_begin(&ex.id, &format!("{}:1", ex.id), "run", &json!({"program": "pacman", "args": ["-Syu"]}), "run pacman").unwrap();
+        mem.save_plan(&ex.id, &ex.name, &ex.source, "running", &serde_json::to_value(&ex).unwrap());
+    }
+    let fake = Fake::default();
+    let c = Arc::new(Core::new(Memory::open(&db).unwrap(), Box::new(fake.clone())));
+    c.recover();
+    assert!(calls(&fake).is_empty(), "not reissued: {:?}", calls(&fake));
+    let failed: Vec<Value> = c.handle(&json!({"op": "events", "since": 0, "limit": 100}))["events"].as_array().unwrap().iter()
+        .filter(|e| e["kind"] == "plan.failed").cloned().collect();
+    assert!(failed.iter().any(|e| e["data"]["error"].as_str().unwrap_or("").contains("unsure whether")), "the human is told: {failed:?}");
+    // A setting is harmless to repeat, so it is.
+    let plan = json!({"plan": "quiet", "steps": [{"do": "set", "what": "power.profile", "to": "power-saver"}]});
+    {
+        let mem = Memory::open(&db).unwrap();
+        let mut ex = engine::new_exec(&plan, "human");
+        ex.approved = true;
+        ex.counter = 0;
+        mem.journal_begin(&ex.id, &format!("{}:1", ex.id), "set", &json!({"what": "power.profile", "to": "power-saver"}), "set").unwrap();
+        mem.save_plan(&ex.id, &ex.name, &ex.source, "running", &serde_json::to_value(&ex).unwrap());
+    }
+    let c = Arc::new(Core::new(Memory::open(&db).unwrap(), Box::new(fake.clone())));
+    c.recover();
+    assert_eq!(calls(&fake), vec!["set power.profile power-saver"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

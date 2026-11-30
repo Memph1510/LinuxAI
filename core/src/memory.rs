@@ -151,13 +151,15 @@ impl Memory {
     }
 
     // ---- journal ----
-    pub fn journal_begin(&self, plan_id: &str, key: &str, verb: &str, args: &Value, explain: &str) -> i64 {
+    /// The durable record that an action is about to happen. An action never runs without it (review 2026-11-30 #4):
+    /// if it can't be written, the caller doesn't act.
+    pub fn journal_begin(&self, plan_id: &str, key: &str, verb: &str, args: &Value, explain: &str) -> Result<i64, String> {
         let db = self.c();
-        self.wr(db.execute(
+        let ok = self.wr(db.execute(
             "INSERT INTO journal(ts, plan_id, step_key, verb, args, explain, status) VALUES (?1,?2,?3,?4,?5,?6,'started')",
             params![now(), plan_id, key, verb, args.to_string(), explain],
         ));
-        db.last_insert_rowid()
+        if ok { Ok(db.last_insert_rowid()) } else { Err(self.write_failures().1) }
     }
 
     pub fn journal_end(&self, id: i64, status: &str, result: &str) {

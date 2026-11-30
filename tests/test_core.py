@@ -336,7 +336,8 @@ def test_mind_resolves_a_thought(env, live_core):
 
 
 def test_core_survives_kill_9_mid_plan(tmp_path):
-    """Kill the real daemon in the middle of a plan; on restart it finishes the plan."""
+    """Kill the real daemon in the middle of a plan's program; on restart it picks the plan up, doesn't run the
+    interrupted program again (it may have done its work: review 2026-11-30 #5), and says so."""
     if not CORE_BIN.exists():
         pytest.skip("build core first")
     from linuxai.core_client import Core
@@ -366,13 +367,17 @@ def test_core_survives_kill_9_mid_plan(tmp_path):
     try:
         for _ in range(100):
             evs = core.request("events", since=0, limit=10000)["events"]
-            if any(e["kind"] == "ai.tell" and e["data"].get("text") == "slow job finished" for e in evs):
+            if any(e["kind"] == "plan.failed" for e in evs):
                 break
             time.sleep(0.2)
         else:
-            raise AssertionError("plan was not finished after restart")
+            raise AssertionError("the plan wasn't picked up after the restart")
         assert any(e["kind"] == "plan.resumed" for e in evs)
-        assert (tmp_path / "ran").read_text().splitlines()[-1] == "second"
+        failed = [e["data"].get("error", "") for e in evs if e["kind"] == "plan.failed"]
+        assert any("unsure whether" in f for f in failed), failed
+        # The whole history of effects: the interrupted program ran once, nothing after it ran, nothing was repeated.
+        assert (tmp_path / "ran").read_text().splitlines() == ["started"]
+        assert not any(e["kind"] == "ai.tell" and e["data"].get("text") == "slow job finished" for e in evs)
     finally:
         proc.terminate()
 

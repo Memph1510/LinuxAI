@@ -437,6 +437,12 @@ pub struct Report {
     pub explain: Vec<String>,
 }
 
+/// Actions that may be repeated when a restart left their outcome unknown: setting a value, a limit, or a service's
+/// state ends the same however many times it's done. Everything else is asked about, not repeated.
+fn replay_safe(verb: &str) -> bool {
+    matches!(verb, "set" | "limit" | "start" | "stop" | "restart")
+}
+
 /// A target the human could actually see and say "always" to: a literal value, not `$var`, `{$var}` or a pattern.
 fn literal_target(t: &str) -> bool {
     !t.contains('$') && !t.contains('*')
@@ -1374,14 +1380,19 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
         }
         match status.as_str() {
             "done" => return Ok(serde_json::from_str(&result).unwrap_or(Value::Null)),
-            "started" if spec.effect >= Effect::External => {
-                return Err(format!("unsure whether '{verb}' completed before a restart; not repeating it"))
+            // Started, outcome unknown (a restart cut it off). Repeat it only if repeating is known to be harmless;
+            // anything else (a program, a message, a booking) may have done its work already (review 2026-11-30 #5).
+            "started" if !replay_safe(verb) => {
+                return Err(format!("unsure whether '{}' finished before LinuxAI restarted, so it isn't run again. \
+                                    Check whether it did its work; run it again if it didn't", verbs::explain(spec, &args)))
             }
             _ => {}
         }
     }
     let text = verbs::explain(spec, &args);
-    let jid = ctx.mem.journal_begin(&exec.id, &key, verb, &args, &text);
+    // No action without its durable start record: otherwise a failure here and a retry could do the work twice.
+    let jid = ctx.mem.journal_begin(&exec.id, &key, verb, &args, &text)
+        .map_err(|e| format!("couldn't record '{text}' before doing it ({e}), so it wasn't done"))?;
     ctx.bus.emit(ctx.mem, "action.started", json!({"plan": exec.name, "plan_id": exec.id, "explain": text}));
     // The calendar is the core's own; everything else goes to the organs. Both are journaled, so nothing repeats.
     let result = match verb {
