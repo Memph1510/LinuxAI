@@ -591,6 +591,24 @@ impl Organ {
             };
         }
         if matches!(op, "watch" | "watches" | "unwatch") {
+            // A watch fetches its address every few minutes from then on: on outside information, an address carrying
+            // data to a site the human hasn't trusted waits for their OK, as opening it would (recheck 2026-11-30: the
+            // watch op came before the H4 gate).
+            if op == "watch" {
+                let url = req["url"].as_str().unwrap_or("");
+                let site = origin(url);
+                if let Some(ok) = req["approved_origin"].as_str() {
+                    if ok != site {
+                        return err(format!("approved for {ok}, but this is {site}"));
+                    }
+                } else if req["_gate"] == true {
+                    let outside = req["taint"] == "outside";
+                    if outside && carries_data(url) && !self.trusted("browse", &site, outside) {
+                        return err(format!("watching that address on {site} sends something to that site: the first time it needs \
+                                            the human's OK. Submit a plan with the `browse` verb (site: \"{site}\"); if they say always, you can watch it directly"));
+                    }
+                }
+            }
             return self.watch_op(op, req);
         }
         if b.owner(&tab) == Some("workspace") && op != "read" && op != "shot" {
@@ -986,6 +1004,12 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         let r = organ.handle(&json!({"op": "go", "tab": tab, "url": "https://example.com/?k=4471", "_gate": true, "taint": "outside"}));
         assert_eq!(r["ok"], false, "{r}");
+        // A watch on such an address waits the same way (it would fetch it every few minutes from then on).
+        let r = organ.handle(&json!({"op": "watch", "url": "https://example.com/?k=4471", "every": "1m", "_gate": true, "taint": "outside"}));
+        assert!(r["ok"] == false && r["error"].as_str().unwrap_or("").contains("`browse` verb"), "{r}");
+        assert!(organ.handle(&json!({"op": "watches"}))["watches"].as_array().map(Vec::is_empty).unwrap_or(false), "nothing set up");
+        let r = organ.handle(&json!({"op": "watch", "url": "https://example.com/?k=4471", "every": "1m", "approved_origin": "https://dat.com"}));
+        assert_eq!(r["ok"], false, "approved for another site: {r}");
 
         // Handing tabs back and forth.
         assert_eq!(organ.handle(&json!({"op": "give", "tab": tab, "to": "human", "note": "log in please"}))["owner"], "human");

@@ -116,6 +116,12 @@ pub fn may_write(peer: Option<u32>, typ: &str, fields: &Value, existing: Option<
     if is_organ(peer) {
         return Ok(());
     }
+    // The AI's own account is the mind, behind the scenes: nobody said anything there for it to relay (recheck
+    // 2026-11-30: it could mark its own source ratings as the human's, relayed).
+    let ai = ai_uids();
+    if peer.map(|u| ai.contains(&u)).unwrap_or(false) && fields.get("relayed_from_human") == Some(&json!(true)) {
+        return Err("behind the scenes, nothing the human said can be relayed: record it as your own".into());
+    }
     if SYSTEM_TYPES.contains(&typ) {
         return Err(format!("'{typ}' records are kept by the core itself"));
     }
@@ -182,6 +188,16 @@ mod tests {
                 assert_ne!(req[k], "human", "{req}");
             }
         }
+    }
+
+    #[test]
+    fn the_ai_s_own_account_relays_nothing_from_the_human() {
+        // Recheck 2026-11-30: behind the scenes the AI could mark its own source rating as the human's, relayed.
+        std::env::set_var("LINUXAI_AI_UID", "424243");
+        let rating = json!({"domain": "x.example", "credibility": "trusted", "by": "ai", "relayed_from_human": true});
+        assert!(may_write(Some(424243), "source", &rating, None).is_err());
+        assert!(may_write(Some(424243), "source", &json!({"domain": "x.example", "credibility": "trusted", "by": "ai"}), None).is_ok());
+        assert!(may_write(Some(424244), "source", &rating, None).is_ok(), "the human's session may relay what they said");
     }
 
     #[test]
