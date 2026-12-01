@@ -198,7 +198,8 @@ def main(model: str) -> int:
         else:
             import anthropic
             client = anthropic.Anthropic()
-        print(json.dumps(Extractor(client, model).extract(json.load(sys.stdin))))
+        # Which model read it is kept with the reading (the core labels training data by it).
+        print(json.dumps({**Extractor(client, model).extract(json.load(sys.stdin)), "_model": model}))
         return 0
     except Exception as e:  # noqa: BLE001 - the core records the failure and stores the message without claims
         print(f"extract: {type(e).__name__}: {e}", file=sys.stderr)

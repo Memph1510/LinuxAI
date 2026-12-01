@@ -588,6 +588,9 @@ impl Core {
             // Whether an outside claim proved accurate (review M3): only outside facts, with the evidence that settled
             // it (a record or a plan), once per fact. The sender's track record is the core's to update.
             "fact_verdict" => self.fact_verdict(req),
+            // What a local model could be taught from (linuxai-core export-training): the human's, not the AI's to take.
+            "training_data" if req["_peer_ai"] == true => json!({"ok": false, "error": "the training data is the human's to export"}),
+            "training_data" => crate::training::gather(&self.mem),
             "object" => match self.mem.object(req["id"].as_str().unwrap_or("")) {
                 Some(o) => json!({"ok": true, "object": o}),
                 None => json!({"ok": false, "error": "no such object"}),

@@ -1823,3 +1823,22 @@ fn a_search_finds_an_old_record_and_reminders_skip_the_past() {
     assert_eq!(agenda.iter().map(|e| e["title"].as_str().unwrap()).collect::<Vec<_>>(), vec!["Dispatch call"]);
     assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
 }
+
+#[test]
+fn the_human_s_answers_are_on_record_and_the_training_data_is_theirs() {
+    // The owner, 2026-12-01: collect what a local model could be taught from. A question and the human's answer are
+    // recorded as an event; only the human's side (not the AI's own account) can take the data out.
+    let (c, _fake) = core();
+    let r = c.submit(&json!({"plan": "counter", "steps": [{"ask": "Counter Hollis at $1,800?", "opts": ["yes", "no"], "as": "go"},
+                                                          {"tell": "ok {$go}"}]}), "human");
+    let id = r["result"]["plan_id"].clone();
+    assert_eq!(c.handle(&json!({"op": "answer", "plan_id": id, "text": "no, hold at $1,900", "source": "human"}))["ok"], true);
+    let ev = c.mem.events_of_kind("plan.answered");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!((ev[0]["data"]["question"].as_str(), ev[0]["data"]["answer"].as_str(), ev[0]["data"]["by"].as_str()),
+               (Some("Counter Hollis at $1,800?"), Some("no, hold at $1,900"), Some("human")));
+    let data = c.handle(&json!({"op": "training_data"}));
+    assert_eq!(data["answers"].as_array().map(Vec::len), Some(1), "{data}");
+    let refused = c.handle(&json!({"op": "training_data", "_peer_ai": true}));
+    assert_eq!(refused["ok"], false, "{refused}");
+}
