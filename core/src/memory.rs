@@ -388,6 +388,34 @@ impl Memory {
         out
     }
 
+    /// How many of the facts taken from a message were later confirmed and contradicted (`fact_verdict`).
+    pub fn verdicts_for_message(&self, message: &str) -> (i64, i64) {
+        let db = self.c();
+        let Ok(mut st) = db.prepare("SELECT json_extract(fields, '$.verdict'), COUNT(*) FROM objects \
+                                     WHERE json_extract(fields, '$.source.message') = ?1 GROUP BY 1") else { return (0, 0) };
+        let rows = st.query_map(params![message], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)));
+        let (mut ok, mut wrong) = (0, 0);
+        for (v, n) in rows.into_iter().flatten().flatten() {
+            match v.as_deref() {
+                Some("confirmed") => ok += n,
+                Some("contradicted") => wrong += n,
+                _ => {}
+            }
+        }
+        (ok, wrong)
+    }
+
+    /// Every recorded event of one kind, oldest first.
+    pub fn events_of_kind(&self, kind: &str) -> Vec<Value> {
+        let db = self.c();
+        let Ok(mut st) = db.prepare("SELECT id, ts, data FROM events WHERE kind = ?1 ORDER BY id") else { return vec![] };
+        st.query_map(params![kind], |r| {
+            let data: String = r.get(2)?;
+            Ok(json!({"id": r.get::<_, i64>(0)?, "ts": r.get::<_, f64>(1)?, "kind": kind,
+                      "data": serde_json::from_str::<Value>(&data).unwrap_or(Value::Null)}))
+        }).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Objects of a type whose `field` is exactly `value` (a text field such as an id from outside), newest first.
     pub fn objects_with(&self, typ: &str, field: &str, value: &str, limit: Option<usize>) -> Vec<Value> {
         if !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {

@@ -907,6 +907,12 @@ pub fn answer(exec: &mut Exec, text: &str, by: &str, ctx: &Ctx) {
     if exec.status != "waiting:answer" {
         return;
     }
+    // The question and its answer, on record: who answered what is part of the history, and the human's own answers
+    // are what a local model would be taught from (`linuxai-core export-training`).
+    let w = &exec.wait;
+    ctx.bus.emit(ctx.mem, "plan.answered", json!({"plan_id": exec.id, "plan": exec.name, "question": w["question"],
+        "why": w["why"], "lean": w["lean"], "opts": w["opts"], "approval": w["approval"] == true, "outside": w["outside"] == true,
+        "answer": text, "by": by}));
     if exec.wait.get("approval").and_then(Value::as_bool).unwrap_or(false) {
         if let Some(always) = read_approval(text) {
             if always {

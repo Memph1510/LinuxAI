@@ -396,9 +396,16 @@ pub fn apply_code_check(form: &mut Value, subject: &str, text: &str) {
 }
 
 /// Run the extractor command (no tools, no memory: it reads the cleaned email on stdin and prints the form).
+/// What the model reading an email is given: the cleaned message, nothing else.
+pub fn extractor_input(info: &Value) -> Value {
+    json!({"subject": info["subject"], "from": info["source"]["from"], "from_name": info["source"]["from_name"],
+           "date": info["source"]["date"], "text": info["text"]})
+}
+
+/// The model's reading of an email, held to the form, then the core's own code check. What the model itself produced,
+/// and which model it was, are kept in `_reading` (what a local model can later be taught from).
 pub fn extract(info: &Value, cmd: &str) -> (Value, Option<String>) {
-    let input = json!({"subject": info["subject"], "from": info["source"]["from"], "from_name": info["source"]["from_name"],
-                       "date": info["source"]["date"], "text": info["text"]});
+    let input = extractor_input(info);
     let run = || -> Result<Value, String> {
         let mut child = Command::new("sh").args(["-c", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(|e| e.to_string())?;
@@ -409,11 +416,13 @@ pub fn extract(info: &Value, cmd: &str) -> (Value, Option<String>) {
         }
         serde_json::from_slice(&out.stdout).map_err(|e| format!("extractor output: {e}"))
     };
-    let (mut form, err) = match run() {
-        Ok(v) => (check_form(&v), None),
-        Err(e) => (check_form(&json!({"category": "other", "summary": "(could not extract claims from this message)"})), Some(e)),
+    let (mut form, err, by) = match run() {
+        Ok(v) => (check_form(&v), None, v["_model"].as_str().map(String::from)),
+        Err(e) => (check_form(&json!({"category": "other", "summary": "(could not extract claims from this message)"})), Some(e), None),
     };
+    let reading = if err.is_none() { json!({"by": by.unwrap_or_else(|| "unknown".into()), "output": form.clone()}) } else { Value::Null };
     apply_code_check(&mut form, info["subject"].as_str().unwrap_or(""), info["text"].as_str().unwrap_or(""));
+    form["_reading"] = reading;
     (form, err)
 }
 
@@ -599,7 +608,7 @@ pub fn ingest(raw: &[u8], api: &dyn Api, cfg: &MailConfig) -> Result<Value, Stri
         "attachments": info["attachments"], "truncated": info["truncated"], "hidden_text_removed": info["hidden_text_removed"],
         "self_contradictions": facts["self_contradictions"], "flagged_by_code": facts["flagged_by_code"],
         "contact": person["contact"], "reliability": reliability,
-        "extract_error": extract_error});
+        "extract_error": extract_error, "reading": facts["_reading"]});
     let mid = must(api.call("object_put", json!({"type": "message", "handle": key("message"), "upsert": true, "fields": message})),
                    "storing the message")?["id"].as_str().unwrap_or("").to_string();
     let mut src = source.clone();
@@ -903,11 +912,17 @@ mod tests {
         let load = json!({"origin": "Dallas, TX", "destination": "Atlanta, GA", "miles": 781, "reference": "HL-2209"});
         let mut l1 = load.clone(); l1["rate_cents"] = json!(164000);
         let mut cfg = MailConfig { mail_dir: dir.join("mail"), authserv_id: Some("mx.linuxai.local".into()),
-            extract_cmd: fake_extractor(&dir, "one", json!({"category": "load_offer", "summary": "Hollis offers $1,640.", "loads": [l1]})) };
+            extract_cmd: fake_extractor(&dir, "one", json!({"category": "load_offer", "summary": "Hollis offers $1,640.", "loads": [l1],
+                                                            "_model": "local:qwen3-4b"})) };
         let raw = email(&["mx.linuxai.local; dmarc=pass"], Some(&hostile_html()), None, "", None);
         let first = ingest(&raw, &core, &cfg).unwrap();
         let msg = core.call("object", json!({"id": first["message"]}))["object"].clone();
         assert_eq!(msg["trust"], "outside");
+        // The model's own reading is kept with the message, with which model made it (training data, docs/LOCAL_MODEL.md),
+        // without the core's code-check flags, which the model didn't produce.
+        assert_eq!(msg["reading"]["by"], "local:qwen3-4b", "{msg}");
+        assert_eq!(msg["reading"]["output"]["summary"], "Hollis offers $1,640.");
+        assert!(msg["reading"]["output"]["flagged_by_code"].is_null() || msg["reading"]["output"]["flagged_by_code"] == json!([]), "{msg}");
         assert_eq!(msg["source"]["authenticated"], true);
         let old = first["facts"][0].as_str().unwrap().to_string();
         // The raw email is kept, readable only by this service.

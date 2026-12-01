@@ -36,6 +36,7 @@ mod prompts;
 mod reach;
 mod send;
 mod tasks;
+mod training;
 mod verbs;
 mod voice;
 mod watch;
@@ -384,6 +385,29 @@ fn main() {
         }
         Some("reach") => reach::run(client::Client::new(arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket))),
         Some("mail") => mail_cmd(&args),
+        Some("export-training") => (|| -> std::io::Result<()> {
+            // linuxai-core export-training --out DIR [--include-claude-labels] [--mail-dir DIR]: examples for teaching a
+            // local model, from what LinuxAI recorded (docs/LOCAL_MODEL.md). Run with sudo: the raw mail is the mail
+            // organ's; the files are handed to whoever ran it.
+            let Some(out) = arg(&args, "--out") else {
+                eprintln!("usage: linuxai-core export-training --out DIR [--include-claude-labels] [--mail-dir DIR]");
+                std::process::exit(2);
+            };
+            let c = client::Client::new(arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket));
+            let data = c.request("training_data", serde_json::json!({}))?;
+            if data["ok"] != true {
+                return Err(std::io::Error::other(data["error"].as_str().unwrap_or("the core said no").to_string()));
+            }
+            let image_mail = PathBuf::from("/var/lib/linuxai-mail/raw");
+            let mail_dir = arg(&args, "--mail-dir").map(PathBuf::from)
+                .or_else(|| std::env::var("LINUXAI_MAIL_DIR").ok().map(PathBuf::from))
+                .unwrap_or_else(|| if image_mail.is_dir() { image_mail } else { mail::MailConfig::from_env().mail_dir });
+            let o = training::Opts { out: PathBuf::from(out), mail_dir, authserv_id: std::env::var("LINUXAI_AUTHSERV_ID").ok(),
+                                     include_claude: args.iter().any(|a| a == "--include-claude-labels") };
+            let m = training::write(&data, &o).map_err(std::io::Error::other)?;
+            println!("{}", serde_json::to_string_pretty(&m).unwrap_or_default());
+            Ok(())
+        })(),
         Some("models") => {
             // linuxai-core models local | linuxai-core models fetch <name>: small models that run on this machine.
             let r = match args.get(2).map(String::as_str) {

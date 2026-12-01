@@ -233,6 +233,8 @@ checker agent reviews, as the independent review did by hand). Costs more tokens
 
 **Then**: install on the owner's laptop (Stage 2 in `docs/CHECKLIST.md`) and a multi-day soak on real hardware;
 real SMTP sending with the owner's account (approved messages only); a local small model for triage (level 1.5);
+a model of our own: fine-tune the local model on the owner's work once real data exists (the export is ready:
+`linuxai-core export-training`, docs/LOCAL_MODEL.md);
 browser steps in plans (pages that need clicking before rows show); then features again.
 
 The disposable-VM checks the Drive orchestrator report of 2026-11-21 suggested are part of the boot test since

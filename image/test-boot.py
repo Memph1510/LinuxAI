@@ -189,6 +189,12 @@ LATE_CHECKS = [
      r"runs as linuxai-ai; connected to the core True; its account can read the key file no", 240),
     ("after a restart of the core alone, the mind and reach carry on: a message and an approval request still reach the human",
      "python3 /tmp/aicheck.py restart", r"the mind reconnected True; .*a message reached the human True; an approval request reached the human True", 300),
+    ("training data: the export writes files only the owner can read; the AI's account can't take it",
+     "rm -rf /tmp/lx-train; linuxai-core export-training --socket /run/linuxai/core.sock --out /tmp/lx-train >/dev/null 2>/tmp/lx-train.err;"
+     " echo modes $(stat -c '%a' /tmp/lx-train /tmp/lx-train/manifest.json /tmp/lx-train/reading_email.jsonl);"
+     " echo refused $(runuser -u linuxai-ai -- linuxai-core export-training --socket /run/linuxai/core.sock --out /tmp/lx-ai 2>&1 | grep -c \"human's to export\");"
+     " cat /tmp/lx-train.err | head -3",
+     r"modes 700 600 600\s+refused 1"),
 ]
 
 
