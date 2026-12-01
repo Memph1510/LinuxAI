@@ -184,6 +184,14 @@ then agreements, then background delivery, then the rest). Each has a regression
 | 10 | A weekly 8 a.m. New York meeting moved to 7 a.m. after the clocks changed | Events keep their time zone; each occurrence is the same local clock time on its own date, whatever the machine's zone. |
 | 11 | Blender's default Cycles render failed on a build without OpenImageDenoise | Left to the scene, it renders without denoising and says so; asked to denoise, it says why it can't. Not checked against the image's Blender (it ships OIDN as far as known). |
 
+Three more, from a recheck of the fixes (2026-11-30, relayed by the owner from another session), fixed 2026-12-01:
+
+| Gap | Fix |
+|---|---|
+| A command the human said "always" to also covered a command hidden inside it (`git log $(…)`, `` `…` ``, `git log & …`): it ran outside the sandbox as the human, who has passwordless sudo | "Always" covers the command with plain arguments only: no command substitution, no redirection, no lone `&`, nothing that runs or writes through an option (`find -exec`, `sed e`, a shell, `xargs`); anything else is asked. A lone `&` now splits a command in the read-only check too. |
+| A page watch came before the per-site trust gate: on outside information, the AI could watch an address carrying data to an untrusted site, fetched every few minutes | Watching such an address waits for the human's OK (`browse` verb), as opening it does; an approval is for its own site only. |
+| The AI could mark a source rating as the human's ("relayed") behind the scenes or right after reading a page, and it outranked its own | Behind the scenes nothing is relayed (refused by the core for the AI's own account too); after outside information the rating is the AI's, marked "while reading outside information", and never outranks one made without it. |
+
 ### Crashes and dependencies (2026-11-21, from "how are bugs, crashes and security handled?")
 
 | Gap | Fix |

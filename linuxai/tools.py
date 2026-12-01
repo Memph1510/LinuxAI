@@ -54,7 +54,8 @@ SAFE_REDIRECT = re.compile(r"\d?>\s*/dev/null|2>&1")
 
 
 def _segments(command: str) -> list[str]:
-    return [s.strip() for s in re.split(r"\|\|?|&&|;|\n", command) if s.strip()]
+    # A lone "&" runs what follows as a command of its own (not "&&", nor the "&" of "2>&1" or "&>").
+    return [s.strip() for s in re.split(r"\|\|?|&&|;|\n|(?<![<>&])&(?![>&])", command) if s.strip()]
 
 
 # Read-only programs that still have a mode that writes, runs something, or changes the system (independent review C1,
@@ -266,10 +267,28 @@ def suggest_prefix(command: str) -> str:
 
 
 def matches_allow(command: str, prefixes: list[str]) -> bool:
+    """Is every part of this command one the human said "always" to (or read-only)? "Always" for a command covers that
+    command with plain arguments, never another command hidden inside it (recheck 2026-11-30: `git log $(...)` or
+    `git log & ...` matched "git log" and ran outside the sandbox as the human, who has sudo): no command substitution,
+    no redirection, nothing that runs or writes through an option (find -exec, sed e, ...). Anything else is asked."""
+    if re.search(r"`|\$\(|<\(|>\(", command) or ">" in SAFE_REDIRECT.sub("", command):
+        return False
     segs = _segments(command)
-    return bool(segs) and all(
-        is_read_only(s) or any(s == p or s.startswith(p + " ") for p in prefixes) for s in segs
-    )
+
+    def granted(seg: str) -> bool:
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            return False
+        if not words or any(w in ("&", "|", ";") for w in words):
+            return False
+        head = os.path.basename(words[1] if words[0] in ("sudo", "doas") and len(words) > 1 else words[0])
+        body = words[1:] if words[0] in ("sudo", "doas") else words
+        if _writes(head, body) or head in ("sh", "bash", "zsh", "dash", "eval", "exec", "env", "xargs"):
+            return False
+        return any(seg == p or seg.startswith(p + " ") for p in prefixes)
+
+    return bool(segs) and all(is_read_only(s) or granted(s) for s in segs)
 
 
 # Pictures cost about (width x height) / 750 tokens each time a request carries them, and a tool result stays in
@@ -1271,18 +1290,32 @@ class Toolbox:
         if credibility not in ("trusted", "useful", "doubtful", "blocked") or not domain:
             raise _Invalid("credibility must be trusted, useful, doubtful or blocked, and domain a hostname")
         # Recorded as the AI's (relayed when the human said it): only the human's own words make it theirs (review M3).
+        # "Relayed" needs the human to have been there to say it: never behind the scenes, and not on a turn that read
+        # outside information, which may be what's asking for the rating (recheck 2026-11-30). Then it's the AI's own,
+        # marked as made while reading outside information.
+        note = ""
+        relayed = bool(from_human)
+        if relayed and (self.mind or self.outside_seen):
+            relayed = False
+            note = (" Recorded as your own rating, not the human's: " +
+                    ("behind the scenes the human didn't say it." if self.mind else
+                     "this turn read outside information. Ask the human to say it themselves if it's theirs."))
         r = self._core("object_put", type="source", handle=domain, fields={
             "domain": domain, "category": category, "credibility": credibility, "why": why,
-            "by": "ai", "relayed_from_human": bool(from_human)})
+            "by": "ai", "relayed_from_human": relayed, "while_outside": bool(self.outside_seen)})
         ui.out(ui.dim(f"\n  source {domain} [{category}]: {credibility}"))
-        return "Recorded." if r.get("ok") else f"Error: {r.get('error')}"
+        return ("Recorded." + note) if r.get("ok") else f"Error: {r.get('error')}"
 
     def t_list_sources(self, category: str) -> str:
         found = self.sources(category)
         if not found:
             return f"No sources rated yet for {category}. Rate the ones you use (rate_source)."
         def who(s: dict) -> str:
-            return "the human" if s.get("by") == "human" else "the human, relayed by you" if s.get("relayed_from_human") else "you"
+            if s.get("by") == "human":
+                return "the human"
+            if s.get("relayed_from_human"):
+                return "the human, relayed by you"
+            return "you, while reading outside information" if s.get("while_outside") else "you"
         return "\n".join(f"- {s['domain']}: {s['credibility']} ({s['category']}, by {who(s)}) - {s['why']}" for s in found)
 
     def sources(self, category: str | None = None) -> list[dict]:
@@ -1299,7 +1332,9 @@ class Toolbox:
         best: dict[tuple, Any] = {}
         for r in rows:  # newest first
             key = (r.get("domain"), r.get("category"))
-            rank = 2 if r.get("by") == "human" else 1 if r.get("relayed_from_human") else 0
+            # The human's own, then relayed from them, then the AI's; a rating made while reading outside information
+            # never outranks one made without it.
+            rank = 3 if r.get("by") == "human" else 2 if r.get("relayed_from_human") else 0 if r.get("while_outside") else 1
             if key not in best or rank > best[key][0]:
                 best[key] = (rank, r)
         best = {k: v[1] for k, v in best.items()}

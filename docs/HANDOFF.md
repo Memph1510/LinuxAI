@@ -175,6 +175,9 @@ dropped, verbose commands stalling, searches missing old records, recurring even
 changes, and Blender renders failing without a denoiser. All fixed 2026-11-30 (CHECKLIST, "Second independent
 review"), each with a test that fails on the old code. The ISO build now rebuilds Quickshell from Arch's PKGBUILD
 (pinned commit) against the Qt it ships: Arch's binary had lagged a Qt update and warned it could crash.
+A recheck of those fixes (relayed by the owner, 2026-11-30) found three more gaps, fixed 2026-12-01: an "always"
+for a command covered commands hidden inside it (run outside the sandbox, as the human with sudo); a page watch
+skipped the per-site trust gate; the AI could pass off a source rating as the human's (CHECKLIST, the same section).
 
 **Unproven** (the biggest risks, in order):
 1. ~~The real Claude model has never run.~~ **Ran 2026-11-22** (issue #14): the request shape was accepted as
