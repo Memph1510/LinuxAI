@@ -2,7 +2,8 @@
 """Stock local model, raw versus with the production checks, on frozen fictional freight threads.
 
 Before any fine-tuning: how well does the stock checkpoint read freight email on its own, and as the core would store
-it (`linuxai-core mail check`: the form's second check by code, then the code check for steering or payment-redirect
+it (`linuxai-core mail check`: the form's second check by code, where a zero weight, rate, mileage or amount is empty;
+the time-zone check, which drops an offset the email never stated; then the code check for steering or payment-redirect
 wording)? Both are scored on the same held-out cases (tests/fixtures/freight_eval.json, frozen by
 tests/fixtures/freight_eval_manifest.json, split by whole thread or load) for:
 

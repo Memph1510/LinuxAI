@@ -79,6 +79,18 @@ GPU; the form's schema enforced by the server). Nothing left the machine.
 - Speed is this machine's CPU only (part of the runs shared it with a benchmark); a laptop GPU would be faster.
   Accuracy is the model's own and carries over.
 
+### Zeros and time zones (no model)
+
+Two more checks by code on every form, whatever model filled it (2026-12-08, after measuring stock Qwen3 4B on the
+fictional freight cases in `tests/local_model_eval.py`):
+- **Zero isn't a stated value.** A weight, rate, per-mile rate or mileage of 0 is empty, and a $0 money line is
+  dropped: a reader writing "not stated" as 0 would otherwise look certain.
+- **No invented time zones.** A time the reader gave an offset (`2026-12-18T08:00:00-06:00`) keeps it only if the
+  email states a zone for it: in that field's as-written text, when that text really is in the email, or else
+  anywhere in the email (CST, Eastern Time, UTC-6, an offset after a time; "PT" or "CT" only right after a time). If
+  not, the offset is dropped (`2026-12-18T08:00:00`: the stated local time, zone unknown) and the change is listed
+  in `normalized_by_code`.
+
 ### The code check (no model)
 
 Because a small model can miss manipulation, the core also checks every email's cleaned text **by code**, whatever

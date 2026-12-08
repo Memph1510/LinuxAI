@@ -89,7 +89,9 @@ grouping; the script refuses to run if the cases changed after freezing). The sc
 older quote (and a forward duplicating the original), a base rate versus conditional incentives, appointment times
 with no time zone, overlapping appointments for one truck, a tracking request sent but not accepted, and a price
 agreed by phone versus an unsigned rate confirmation. It scores the model's own reading and the reading after the
-production checks (`linuxai-core mail check`) for critical-field accuracy, critical errors (the dangerous mistake each
+production checks (`linuxai-core mail check`: the form's second check, where a zero weight, rate, mileage or amount
+is empty; the time-zone check, which drops an offset the email never stated, keeping the local time and noting it in
+`normalized_by_code`; and the code check for steering wording) for critical-field accuracy, critical errors (the dangerous mistake each
 scenario names), false certainty (a wrong value, a value the email doesn't state, an invented time zone, a claim
 that didn't happen), correct abstentions, latency and the server's peak memory.
 
