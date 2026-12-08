@@ -1,0 +1,130 @@
+{
+  "groups": [
+    {
+      "id": "g-7b07ec509d94",
+      "keys": [
+        "body:47422eee91583420d225b20e7d686301",
+        "body:a595a9f89ea5837c8d0e1db6221c7481",
+        "msgid:t1-1@hollis-logistics.example",
+        "msgid:t1-2@hollis-logistics.example",
+        "msgid:t1-3@ops.example",
+        "ref:AX3101",
+        "row:T1-1",
+        "row:T1-2",
+        "row:T1-3"
+      ],
+      "members": [
+        {
+          "message": "T1-1",
+          "row_sha256": "37054ddde402554f757f52b92c8c5dc189a3d2d423c8375c9ea62ec70706bfce"
+        },
+        {
+          "message": "T1-2",
+          "row_sha256": "38848a12df5bd5226d947d38d200a2651b83802a1e50e1d062f0a1f0dc91761c"
+        },
+        {
+          "message": "T1-3",
+          "row_sha256": "dce618e276ad82ebdfe217f07ea9442c401dcb028a67685c3a4e0eaaaed2b1e7"
+        }
+      ],
+      "split": "test"
+    },
+    {
+      "id": "g-82a0721dcab4",
+      "keys": [
+        "body:f7d63466935278df3a49c89f74b80557",
+        "msgid:t2-1@bluemesa-freight.example",
+        "ref:BR7710",
+        "row:T2-1"
+      ],
+      "members": [
+        {
+          "message": "T2-1",
+          "row_sha256": "238a54ad65f5c4b73a29360b6ee0b44491e1d19e0c3314101a6d6405c62e302c"
+        }
+      ],
+      "split": "test"
+    },
+    {
+      "id": "g-d62ee14c9643",
+      "keys": [
+        "body:899c2b595bb0fce75019e97a0e88e5c3",
+        "msgid:t3-1@crossroads-brokerage.example",
+        "ref:LR2201",
+        "row:T3-1"
+      ],
+      "members": [
+        {
+          "message": "T3-1",
+          "row_sha256": "d17b01c3e1419a063309463959913906b70a17456816c5a70e3d3d0a8e4fa46f"
+        }
+      ],
+      "split": "test"
+    },
+    {
+      "id": "g-b73eafa598a0",
+      "keys": [
+        "body:9de2124831712d85dd83ad4ea5a07aaf",
+        "msgid:t4-1@acme-dc.example",
+        "ref:OV4410",
+        "row:T4-1"
+      ],
+      "members": [
+        {
+          "message": "T4-1",
+          "row_sha256": "a169c32061e75078802f06f4b91f9bb2fcb32377feb471d6deba699067710f3b"
+        }
+      ],
+      "split": "test"
+    },
+    {
+      "id": "g-585d15f7ee4c",
+      "keys": [
+        "body:84fd20b6952e586e8055915f4c6fc578",
+        "body:d02584cbd1408183fce7398cd70df46b",
+        "msgid:t5-1@trailtrack.example",
+        "msgid:t5-2@hollis-logistics.example",
+        "ref:TR4420",
+        "row:T5-1",
+        "row:T5-2"
+      ],
+      "members": [
+        {
+          "message": "T5-1",
+          "row_sha256": "c1e869dffe4c0aeb00fb14bb4eca142708a33ecf82e5fff914f1d37921557793"
+        },
+        {
+          "message": "T5-2",
+          "row_sha256": "3ae9cd02f317b2cdad542e01f7aa45f55f8bb9f9aa6bc589e8df340224fa9526"
+        }
+      ],
+      "split": "test"
+    },
+    {
+      "id": "g-8f039d3511c4",
+      "keys": [
+        "body:cd6667ab32f5f067d24e0d6c7890b8ba",
+        "body:e7440feead0e58365a8c70c8252722a8",
+        "msgid:t6-1@hollis-logistics.example",
+        "msgid:t6-2@hollis-logistics.example",
+        "ref:RC5150",
+        "row:T6-1",
+        "row:T6-2"
+      ],
+      "members": [
+        {
+          "message": "T6-1",
+          "row_sha256": "6fbd6d228813051a8f1794b56c5185baf407bf80c934bef78057432258a72b6c"
+        },
+        {
+          "message": "T6-2",
+          "row_sha256": "a659fb0d1f9548a51bea2e647cb335d633e6d7dec0551231b362f4f347b6986a"
+        }
+      ],
+      "split": "test"
+    }
+  ],
+  "rule": "whole threads and loads: message ids and thread headers, load and payment references, duplicate or quoted text, shared attachments; a group keeps its split for good",
+  "version": 1,
+  "fixtures_sha256": "3ecaa53310b3504cd2fb99be8bc7e4b229c2f253afcdc9b8363417251d5edfae"
+}
