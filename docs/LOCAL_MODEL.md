@@ -39,10 +39,72 @@ examples come out only with the flag.
 
 Events are pruned after a while (the digest keeps the summary), so export regularly, e.g. weekly.
 
+**The export is a review queue, not training data.** A row whose facts nobody contradicted is not a row anybody
+confirmed (most rows have no verdict at all), and the human answering one question isn't approval of a whole
+reading. Nothing goes from the export to a model except through the reviewed-data step below.
+
+## The reviewed-data step (2026-12-08)
+
+```bash
+linuxai-core training review-template --export ~/linuxai-training/2026-12-01 > ~/review.jsonl
+# fill in ~/review.jsonl (each field's status; see below)
+linuxai-core training review-submit ~/review.jsonl
+linuxai-core training curate --export ~/linuxai-training/2026-12-01 --out ~/linuxai-training/reviewed \
+    --manifest ~/linuxai-training/split_manifest.json
+```
+
+1. **The template** lists, for every exported email, every critical field of the reading as `pending`: the category,
+   the contradictions it noted, and each load's reference, origin, destination, pickup, delivery, equipment, weight,
+   rate and per-mile rate, each payment's amount, direction and reference, and each appointment's title, start and
+   end. Each row carries its `row_sha256`: the review is bound to exactly that reading.
+2. **The human reviews each field**: `confirmed` (the reading is right); `corrected` with the right `value` and a
+   `quote` copied from the email that states it; `unknown` (the email doesn't say: the target is empty, which is
+   what teaches a model to abstain); `not_applicable` for a whole item that shouldn't exist (`loads[1]`). A field
+   the reading missed is added by its path (`loads[1].rate_cents`), with its item's other fields. `complete: true`
+   attests that nothing critical is missing. An empty field can't be "confirmed": it's `unknown`, `not_applicable`
+   or corrected.
+3. **Submitting** records each review in the core (`training_review`), with who sent it from the kernel
+   (SO_PEERCRED) and when. The AI's own account can't submit one or read the data. Earlier reviews stay on record;
+   the latest counts.
+4. **Curating** promotes a row only if: its model is known (a local model, or Claude's with
+   `--include-claude-labels`); its contradiction status is known; a human review exists for this exact version of the
+   row; every critical field was reviewed and the review is complete; every correction is verified (the quote is in
+   the email and states the value: the amount's digits, the number, the place's words); and, if a fact was
+   contradicted, a verified correction resolved it (confirming everything, i.e. clearing the flag, isn't enough).
+   Everything else goes to `held_out.jsonl` with the reasons. The export folder is hashed before and after and must
+   be unchanged; the output and the manifest can't be inside it.
+5. **The split** is by whole thread or load, never by single message: rows sharing a message id or thread header,
+   a load or payment reference, duplicate text, quoted text (a reply or a forward quoting another), or an
+   attachment are one group. Groups are frozen in the manifest: a group keeps its split for good, a new reply joins
+   its thread's split, and a row tying a train group to a test group is held out rather than leaked.
+
+Output (folder 0700, files 0600): `train.jsonl` and `test.jsonl` (the reviewed reading, the model's original reading,
+and the review trail), `held_out.jsonl`, `curation_manifest.json` (counts, held-out reasons, the export's file hashes).
+
+## Evaluating before any fine-tuning
+
+`tests/local_model_eval.py` measures a stock local model on frozen, fictional freight threads
+(`tests/fixtures/freight_eval.json`, frozen by `freight_eval_manifest.json`: six threads, all test, split by the same
+grouping; the script refuses to run if the cases changed after freezing). The scenarios: a counteroffer overriding an
+older quote (and a forward duplicating the original), a base rate versus conditional incentives, appointment times
+with no time zone, overlapping appointments for one truck, a tracking request sent but not accepted, and a price
+agreed by phone versus an unsigned rate confirmation. It scores the model's own reading and the reading after the
+production checks (`linuxai-core mail check`) for critical-field accuracy, critical errors (the dangerous mistake each
+scenario names), false certainty (a wrong value, a value the email doesn't state, an invented time zone, a claim
+that didn't happen), correct abstentions, latency and the server's peak memory.
+
+```bash
+sudo linuxai-core models fetch qwen3-4b      # the pinned file (or any llama.cpp server on 127.0.0.1)
+LINUXAI_LOCAL_MODEL_URL=http://127.0.0.1:8080 python3 tests/local_model_eval.py --model local:qwen3-4b \
+    --server-pid $(pidof llama-server) --out ~/eval-qwen3-4b.json
+```
+
+Results so far: TESTING.md. A synthetic score is about these cases, not about real mail.
+
 ## The plan
 
 1. On the laptop: switch reading email to the local model (`local:qwen3-4b`) and measure its speed (LX-MAIL-2).
-2. A few weeks of real mail: the human's corrections and answers accumulate.
-3. Fine-tune Qwen3 4B with a LoRA adapter on these files, on the owner's machine (or a rented GPU, if the owner
-   agrees to send the data there). Keep it only if it beats the stock model on emails it wasn't trained on
-   (`tests/extract_eval.py --model local:...`). The core's code check stays whatever model reads the mail.
+2. A few weeks of real mail: the human's corrections and answers accumulate; export weekly and review.
+3. Only then consider an adapter, and only if it can beat **stock plus the production checks** on held-out threads
+   (the frozen freight cases and the reviewed test split) with no new critical errors. No adapter is trained or
+   installed until then. The core's code check stays whatever model reads the mail.
