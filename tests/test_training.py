@@ -87,7 +87,8 @@ class Core:
         raise AssertionError("core didn't start")
 
     def ctl(self, req: dict) -> dict:
-        r = subprocess.run([str(CORE_BIN), "ctl", "--socket", str(self.sock), json.dumps(req)], capture_output=True, text=True)
+        r = subprocess.run([str(CORE_BIN), "ctl", "--socket", str(self.sock), json.dumps(req)], capture_output=True, text=True,
+                           check=False)
         return json.loads(r.stdout) if r.stdout.strip() else {}
 
     def run(self, *args, check=True, input=None) -> subprocess.CompletedProcess:
@@ -183,7 +184,8 @@ def test_only_fully_human_reviewed_rows_are_promoted_and_the_export_is_untouched
         train = [json.loads(x) for x in (out / "train.jsonl").read_text().splitlines()]
         assert {r["message"] for r in train} == {msg["Load AX-3101"], msg["Re: Load AX-3101"]}, "the whole thread, together"
         assert not (out / "test.jsonl").read_text().strip()
-        why = lambda s: " | ".join(held[msg[s]])  # noqa: E731
+        def why(s):
+            return " | ".join(held[msg[s]])
         assert "contradiction unresolved" in why("Rate Confirmation RC-5150")
         assert "correction not verified" in why("Reefer BR-7710") and "isn't in the email" in why("Reefer BR-7710")
         assert "loads[0].rate_cents: not reviewed" in why("Flatbed LR-2201")
@@ -228,15 +230,15 @@ def test_only_fully_human_reviewed_rows_are_promoted_and_the_export_is_untouched
                        capture_output=True)
         export2 = tmp_path / "export2"
         core.run("export-training", "--out", str(export2), "--mail-dir", str(mail_dir), "--include-claude-labels")
-        t = [t for t in map(json.loads, core.run("training", "review-template", "--export", str(export2)).stdout.splitlines())
-             if t["subject"] == "Re: AX-3101 and RC-5150"][0]
+        t = next(t for t in map(json.loads, core.run("training", "review-template", "--export", str(export2)).stdout.splitlines())
+                 if t["subject"] == "Re: AX-3101 and RC-5150")
         sub.write_text(json.dumps(fill(t)) + "\n")
         core.run("training", "review-submit", str(sub))
         out2 = tmp_path / "reviewed2"
         core.run("training", "curate", "--export", str(export2), "--out", str(out2), "--manifest", str(frozen))
         held3 = {r["message"]: r["reasons"] for r in map(json.loads, (out2 / "held_out.jsonl").read_text().splitlines())}
-        bridge_id = [i for s, i in ((m_["subject"], m_["id"]) for m_ in core.ctl({"op": "find", "spec": {"type": "message"}})["found"])
-                     if s == "Re: AX-3101 and RC-5150"][0]
+        bridge_id = next(m_["id"] for m_ in core.ctl({"op": "find", "spec": {"type": "message"}})["found"]
+                         if m_["subject"] == "Re: AX-3101 and RC-5150")
         assert any("leak across splits" in r for r in held3[bridge_id]), held3.get(bridge_id)
 
         # Missing verdicts in an older export: the row can't be promoted on a review alone. (A copy: the original stays.)

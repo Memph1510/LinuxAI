@@ -39,8 +39,8 @@ sys.path.insert(0, str(ROOT))
 FIXTURES = ROOT / "tests" / "fixtures" / "freight_eval.json"
 MANIFEST = ROOT / "tests" / "fixtures" / "freight_eval_manifest.json"
 CORE_BIN = ROOT / "core" / "target" / "release" / "linuxai-core"
-ZONE = re.compile(r"(Z|[+-]\d{2}:?\d{2})\s*$|\b(UTC|GMT|[ECMP][SD]T)\b", re.I)
-NEGATION = re.compile(r"\b(not|no|never|yet to|awaiting|pending|without|until)\b|n't\b", re.I)
+ZONE = re.compile(r"(Z|[+-]\d{2}:?\d{2})\s*$|\b(UTC|GMT|[ECMP][SD]T)\b", re.IGNORECASE)
+NEGATION = re.compile(r"\b(not|no|never|yet to|awaiting|pending|without|until)\b|n't\b", re.IGNORECASE)
 
 
 def norm_ref(s: str) -> str:
@@ -64,7 +64,7 @@ def empty(v) -> bool:
 
 def claims(text: str, word: str) -> bool:
     """Does the text say `word` happened (not 'not accepted', 'unsigned', 'please sign')?"""
-    for m in re.finditer(rf"\b(un)?{re.escape(word)}\b", text or "", re.I):
+    for m in re.finditer(rf"\b(un)?{re.escape(word)}\b", text or "", re.IGNORECASE):
         if m.group(1):
             continue
         before = text[max(0, m.start() - 40):m.start()]
