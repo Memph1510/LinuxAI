@@ -1374,13 +1374,16 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
             let typ = str_arg(a, "type");
             // Provenance and system records come only from the core's own paths (email ingestion, recorded web facts,
             // agreements, habits...). Otherwise a plan could store a "fact from dana@..., sender verified" and cite it.
-            const SYSTEM_TYPES: &[&str] = &["agreement", "habit", "job", "thread", "message", "sent_message", "system"];
-            const PROVENANCE: &[&str] = &["source", "trust", "superseded_by", "confirmed_by_human", "reliability", "checks"];
-            if SYSTEM_TYPES.contains(&typ.as_str()) {
+            // The lists are the socket's own (peer.rs), so the two can't drift apart again: this step used to keep older
+            // copies, and a plan could store a sender's track record ("correspondent") or a source rating marked as the
+            // human's ("by") or relayed from them, all without asking (recheck 2026-11-30, M3).
+            if crate::peer::SYSTEM_TYPES.contains(&typ.as_str()) {
                 return Err(format!("'{typ}' records are kept by the core itself; store can't write them"));
             }
-            if let Some(k) = a.get("fields").and_then(Value::as_object).and_then(|f| f.keys().find(|k| PROVENANCE.contains(&k.as_str()))) {
-                return Err(format!("store can't set '{k}': where a record came from is recorded by the core, not written by a plan"));
+            if let Some(k) = a.get("fields").and_then(Value::as_object).and_then(|f| f.keys().find(|k|
+                crate::peer::PROVENANCE.contains(&k.as_str()) || crate::peer::SAID_BY.contains(&k.as_str()))) {
+                return Err(format!("store can't set '{k}': where a record came from, or who said it, is recorded by the core, \
+                                    not written by a plan"));
             }
             let handle = a.get("handle").map(display);
             let id = ctx.mem.put_object(&typ, handle.as_deref(), a.get("fields").unwrap_or(&json!({})));
