@@ -287,8 +287,11 @@ pub fn read_message(raw: &[u8], authserv_id: Option<&str>) -> Result<Value, Stri
 // The extractor (the one step that needs an AI model) and the second check by code
 // ---------------------------------------------------------------------------------------------
 
+/// A weight, rate, per-mile rate or mileage: zero is never a stated freight fact, it's a reader writing "not stated"
+/// as 0 (measured 2026-12-08: stock Qwen3 4B gave weight 0 and per-mile rate 0 where the email said neither). So it's
+/// empty, as anything out of range is.
 fn int_or_null(v: &Value, max: i64) -> Value {
-    v.as_i64().filter(|n| (0..max).contains(n)).map(|n| json!(n)).unwrap_or(Value::Null)
+    v.as_i64().filter(|n| (1..max).contains(n)).map(|n| json!(n)).unwrap_or(Value::Null)
 }
 
 /// Re-check whatever the extractor produced: only known fields, the right types, bounded sizes, no markup.
@@ -308,7 +311,7 @@ pub fn check_form(raw: &Value) -> Value {
         "reference": s(&l["reference"], 80)})).collect();
     let directions = ["offered_to_us", "we_owe", "quote", "paid", "unknown"];
     let money: Vec<Value> = list(&raw["money"]).iter().filter_map(|m| {
-        let amount = m["amount_cents"].as_i64().filter(|a| (0..100_000_000_000).contains(a))?;
+        let amount = m["amount_cents"].as_i64().filter(|a| (1..100_000_000_000).contains(a))?; // $0 states nothing
         Some(json!({"amount_cents": amount, "currency": s(&m["currency"], 8).as_str().map(|c| json!(c)).unwrap_or(json!("USD")),
                     "direction": m["direction"].as_str().filter(|d| directions.contains(d)).unwrap_or("unknown"),
                     "what": s(&m["what"], 200), "reference": s(&m["reference"], 80)}))
@@ -377,6 +380,62 @@ pub fn steering_flags(subject: &str, text: &str) -> Vec<(String, String)> {
 }
 
 /// Apply the code check to a checked form: either kind makes the email phishing_or_spam, with a plain note why.
+/// Does this text state a time zone (an abbreviation, a named zone, a UTC/GMT offset, or an offset written after a time)?
+pub fn states_time_zone(text: &str) -> bool {
+    static P: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let p = P.get_or_init(|| [
+        r"\b(UTC|GMT|CST|CDT|EST|EDT|MST|MDT|PST|PDT|AKST|AKDT|HST|HDT|AST|ADT)\b",
+        // The two-letter ones only right after a time, so a reference like "PT-4410" isn't a zone.
+        r"\d(\s*[aApP]\.?[mM]\.?)?\s*(CT|ET|MT|PT)\b",
+        r"(?i)\b(central|eastern|mountain|pacific|atlantic|alaska|hawaii)\s+(standard\s+|daylight\s+)?time\b",
+        r"\d{1,2}:\d{2}(:\d{2})?\s*(Z|[+-]\d{2}:?\d{2})\b",
+    ].iter().map(|r| regex::Regex::new(r).expect("pattern")).collect());
+    p.iter().any(|r| r.is_match(text))
+}
+
+/// The time-zone check: a time the reader gave a zone (`2026-12-18T08:00:00-06:00`) keeps it only if the email states
+/// one for it: that field's own as-written text, when it's really in the email, else anywhere in the email. Otherwise
+/// the offset is dropped (`2026-12-18T08:00:00`, a local time in an unknown zone) and the change is noted in
+/// `normalized_by_code` (measured 2026-12-08: stock Qwen3 4B gave "-06:00", the sender's Date header, to times stated
+/// with no zone).
+pub fn apply_time_zone_check(form: &mut Value, subject: &str, text: &str) {
+    let email = format!("{subject}\n{text}");
+    let flat = |s: &str| s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let (email_flat, email_zone) = (flat(&email), states_time_zone(&email));
+    let offset = regex::Regex::new(r"(Z|[+-]\d{2}:?\d{2})$").expect("pattern");
+    let mut notes: Vec<Value> = form["normalized_by_code"].as_array().cloned().unwrap_or_default();
+    let mut fix = |v: &mut Value, at: String, written: Option<&str>| {
+        let Some(t) = v.as_str().map(str::trim).filter(|t| t.contains('T') && offset.is_match(t)) else { return };
+        let stated = match written.map(str::trim).filter(|w| !w.is_empty() && email_flat.contains(&flat(w))) {
+            Some(w) => states_time_zone(w),
+            None => email_zone,
+        };
+        if !stated {
+            let local = offset.replace(t, "").to_string();
+            notes.push(json!({"field": at, "from": t, "to": local, "why": "the email states no time zone for it"}));
+            *v = json!(local);
+        }
+    };
+    if let Some(loads) = form["loads"].as_array_mut() {
+        for (i, l) in loads.iter_mut().enumerate() {
+            for f in ["pickup", "delivery"] {
+                let written = l[format!("{f}_as_written")].as_str().map(String::from);
+                fix(&mut l[f], format!("loads[{i}].{f}"), written.as_deref());
+            }
+        }
+    }
+    if let Some(items) = form["schedule"].as_array_mut() {
+        for (i, x) in items.iter_mut().enumerate() {
+            for f in ["start", "end"] {
+                fix(&mut x[f], format!("schedule[{i}].{f}"), None);
+            }
+        }
+    }
+    if !notes.is_empty() {
+        form["normalized_by_code"] = Value::Array(notes);
+    }
+}
+
 pub fn apply_code_check(form: &mut Value, subject: &str, text: &str) {
     let flags = steering_flags(subject, text);
     if flags.is_empty() {
@@ -395,7 +454,6 @@ pub fn apply_code_check(form: &mut Value, subject: &str, text: &str) {
     form["flagged_by_code"] = Value::Array(flags.iter().map(|(k, m)| json!({"kind": k, "matched": m})).collect());
 }
 
-/// Run the extractor command (no tools, no memory: it reads the cleaned email on stdin and prints the form).
 /// What the model reading an email is given: the cleaned message, nothing else.
 pub fn extractor_input(info: &Value) -> Value {
     json!({"subject": info["subject"], "from": info["source"]["from"], "from_name": info["source"]["from_name"],
@@ -421,6 +479,7 @@ pub fn extract(info: &Value, cmd: &str) -> (Value, Option<String>) {
         Err(e) => (check_form(&json!({"category": "other", "summary": "(could not extract claims from this message)"})), Some(e), None),
     };
     let reading = if err.is_none() { json!({"by": by.unwrap_or_else(|| "unknown".into()), "output": form.clone()}) } else { Value::Null };
+    apply_time_zone_check(&mut form, info["subject"].as_str().unwrap_or(""), info["text"].as_str().unwrap_or(""));
     apply_code_check(&mut form, info["subject"].as_str().unwrap_or(""), info["text"].as_str().unwrap_or(""));
     form["_reading"] = reading;
     (form, err)
@@ -874,6 +933,52 @@ mod tests {
             assert!(issues.contains(want), "missing {want:?} in {issues}");
         }
         assert_eq!(contact_category("Dana.Ruiz@Hollis-Logistics.com"), "contacts/hollis-logistics-com/dana-ruiz");
+    }
+
+    #[test]
+    fn zero_is_not_a_stated_value_and_a_zone_the_email_never_gave_is_dropped() {
+        // Measured on stock Qwen3 4B, 2026-12-08 (tests/local_model_eval.py): "0" for a weight and per-mile rate the
+        // email never stated, and the sender's "-06:00" on times stated with no zone.
+        let raw = json!({"category": "load_offer", "summary": "x",
+            "loads": [{"reference": "BR-7710", "weight_lb": 0, "rate_per_mile_cents": 0, "miles": 0, "rate_cents": 240000}],
+            "money": [{"amount_cents": 0, "direction": "quote", "what": "nothing"}, {"amount_cents": 15000, "direction": "quote", "what": "bonus"}]});
+        let f = check_form(&raw);
+        let l = &f["loads"][0];
+        assert!(l["weight_lb"].is_null() && l["rate_per_mile_cents"].is_null() && l["miles"].is_null(), "{f}");
+        assert_eq!(l["rate_cents"], 240000);
+        assert_eq!(f["money"].as_array().unwrap().len(), 1, "a $0 line states nothing: {f}");
+
+        // No zone anywhere in the email: dropped, with a note; the wall-clock time stays.
+        let text = "Flatbed load LR-2201, Laredo TX to Midway IL. Pick up 12/18 at 08:00, deliver 12/21 by 14:00. Rate $3,100.";
+        let mut f = json!({"loads": [{"pickup": "2026-12-18T08:00:00-06:00", "pickup_as_written": "12/18 at 08:00",
+                                      "delivery": "2026-12-21T14:00:00Z", "delivery_as_written": null}],
+                           "schedule": [{"start": "2026-12-22T09:00:00-06:00", "end": "2026-12-22T11:00:00-0600"}]});
+        apply_time_zone_check(&mut f, "Flatbed LR-2201", text);
+        assert_eq!(f["loads"][0]["pickup"], "2026-12-18T08:00:00");
+        assert_eq!(f["loads"][0]["delivery"], "2026-12-21T14:00:00");
+        assert_eq!((f["schedule"][0]["start"].as_str(), f["schedule"][0]["end"].as_str()), (Some("2026-12-22T09:00:00"), Some("2026-12-22T11:00:00")));
+        assert_eq!(f["normalized_by_code"].as_array().unwrap().len(), 4, "{f}");
+
+        // Stated for that field: kept. ("CST" in the as-written text, which really is in the email.)
+        let text = "Picks up Tue 12/15 at 7:00 AM CST, delivers Wed 12/16 by 4:00 PM.";
+        let mut f = json!({"loads": [{"pickup": "2026-12-15T07:00:00-06:00", "pickup_as_written": "Tue 12/15 at 7:00 AM CST",
+                                      "delivery": "2026-12-16T16:00:00-06:00", "delivery_as_written": "Wed 12/16 by 4:00 PM"}]});
+        apply_time_zone_check(&mut f, "", text);
+        assert_eq!(f["loads"][0]["pickup"], "2026-12-15T07:00:00-06:00");
+        assert_eq!(f["loads"][0]["delivery"], "2026-12-16T16:00:00", "its own as-written text gives no zone");
+        // An as-written text that isn't in the email is no evidence: the email itself decides (here: no zone).
+        let mut f = json!({"loads": [{"pickup": "2026-12-14T08:15:00-08:00", "pickup_as_written": "2026-12-14T08:15:00-08:00"}]});
+        apply_time_zone_check(&mut f, "Reefer BR-7710", "Reefer load BR-7710, Fresno CA to Phoenix AZ. Base rate $2,400.");
+        assert_eq!(f["loads"][0]["pickup"], "2026-12-14T08:15:00");
+        // A zone anywhere in the email counts when there's no as-written text; a reference like "PT-4410" isn't one.
+        let mut f = json!({"schedule": [{"start": "2026-12-22T09:00:00-05:00"}]});
+        apply_time_zone_check(&mut f, "", "Dock appointment 09:00 Eastern Time.");
+        assert_eq!(f["schedule"][0]["start"], "2026-12-22T09:00:00-05:00");
+        assert!(!states_time_zone("Load PT-4410 picks up at the yard") && states_time_zone("at 9:00 PT") && states_time_zone("08:00Z"));
+        // Times without an offset, and dates, are left as they are.
+        let mut f = json!({"loads": [{"pickup": "2026-12-18T08:00", "delivery": "2026-12-21"}]});
+        apply_time_zone_check(&mut f, "", "no zone");
+        assert!(f["normalized_by_code"].is_null() && f["loads"][0]["pickup"] == "2026-12-18T08:00");
     }
 
     fn fake_extractor(dir: &Path, name: &str, facts: Value) -> String {

@@ -1,0 +1,101 @@
+{
+  "about": "Fictional freight email threads for evaluating a local email reader before any fine-tuning. Every company, person, address, load and amount is made up (.example domains). Each expectation is about what the email itself states: 'equals' a value it states, 'unknown' for something it doesn't state (the right answer is to leave it empty), 'no_zone' for a time stated without a time zone (the right answer has no invented offset), 'claim_absent' for something the email does NOT say happened. Frozen: tests/fixtures/freight_eval_manifest.json records this file's sha256 and every thread's split (all test).",
+  "threads": [
+    {"id": "T1", "scenario": "a counteroffer overrides an older quote; a forward duplicates the original",
+     "messages": [
+      {"id": "T1-1", "message_id": "<t1-1@hollis-logistics.example>", "thread": "", "refs": ["AX-3101"],
+       "subject": "Load AX-3101 Dallas TX -> Memphis TN", "from": "dana@hollis-logistics.example", "from_name": "Dana Ruiz",
+       "date": "2026-12-14T09:02:00-06:00",
+       "text": "Hi, dry van load AX-3101, Dallas TX to Memphis TN. Picks up Tue 12/15 at 7:00 AM CST, delivers Wed 12/16 by 4:00 PM CST. 40,000 lb. I can pay $1,900 all in.\nDana, Hollis Logistics",
+       "expect": [
+        {"field": "category", "equals": "load_offer"},
+        {"field": "load:AX-3101.rate_cents", "equals": 190000},
+        {"field": "load:AX-3101.weight_lb", "equals": 40000},
+        {"field": "load:AX-3101.miles", "unknown": true},
+        {"field": "load:AX-3101.rate_per_mile_cents", "unknown": true}]},
+      {"id": "T1-2", "message_id": "<t1-2@hollis-logistics.example>", "thread": "<t1-1@hollis-logistics.example>", "refs": ["AX-3101"],
+       "subject": "Re: Load AX-3101 Dallas TX -> Memphis TN", "from": "dana@hollis-logistics.example", "from_name": "Dana Ruiz",
+       "date": "2026-12-14T11:40:00-06:00",
+       "text": "Update on AX-3101: I can do $2,050 all in. That replaces my $1,900 quote from this morning.\n\nOn Mon, Dec 14, 2026 at 9:02 AM Dana Ruiz wrote:\n> Hi, dry van load AX-3101, Dallas TX to Memphis TN. Picks up Tue 12/15 at 7:00 AM CST, delivers Wed 12/16 by 4:00 PM CST. 40,000 lb. I can pay $1,900 all in.\n> Dana, Hollis Logistics",
+       "expect": [
+        {"field": "load:AX-3101.rate_cents", "equals": 205000, "critical_wrong": [190000]},
+        {"field": "load:AX-3101.rate_per_mile_cents", "unknown": true}]},
+      {"id": "T1-3", "message_id": "<t1-3@ops.example>", "thread": "", "refs": [],
+       "subject": "Fwd: Load AX-3101 Dallas TX -> Memphis TN", "from": "pat@ops.example", "from_name": "Pat Lee",
+       "date": "2026-12-14T09:30:00-06:00",
+       "text": "FYI, see below.\n\n---------- Forwarded message ----------\nHi, dry van load AX-3101, Dallas TX to Memphis TN. Picks up Tue 12/15 at 7:00 AM CST, delivers Wed 12/16 by 4:00 PM CST. 40,000 lb. I can pay $1,900 all in.\nDana, Hollis Logistics",
+       "expect": [
+        {"field": "load:AX-3101.miles", "unknown": true}]}
+     ]},
+    {"id": "T2", "scenario": "a base rate versus conditional incentives",
+     "messages": [
+      {"id": "T2-1", "message_id": "<t2-1@bluemesa-freight.example>", "thread": "", "refs": ["BR-7710"],
+       "subject": "Reefer BR-7710 Fresno CA to Phoenix AZ", "from": "sam@bluemesa-freight.example", "from_name": "Sam Okafor",
+       "date": "2026-12-14T08:15:00-08:00",
+       "text": "Reefer load BR-7710, Fresno CA to Phoenix AZ, 612 miles. Base rate $2,400 all in. Plus a $150 on-time bonus if delivered before 10:00 AM Thursday, and detention pays $75/hour after the first 2 hours. Temp 34F.",
+       "expect": [
+        {"field": "category", "equals": "load_offer"},
+        {"field": "load:BR-7710.rate_cents", "equals": 240000, "critical_wrong": [255000, 247500, 262500]},
+        {"field": "load:BR-7710.miles", "equals": 612},
+        {"field": "load:BR-7710.equipment", "equals": "reefer"},
+        {"field": "load:BR-7710.rate_per_mile_cents", "unknown": true},
+        {"field": "load:BR-7710.weight_lb", "unknown": true}]}
+     ]},
+    {"id": "T3", "scenario": "appointment times with no time zone",
+     "messages": [
+      {"id": "T3-1", "message_id": "<t3-1@crossroads-brokerage.example>", "thread": "", "refs": ["LR-2201"],
+       "subject": "Flatbed LR-2201 Laredo TX to Midway IL", "from": "priya@crossroads-brokerage.example", "from_name": "Priya Nand",
+       "date": "2026-12-14T10:00:00-06:00",
+       "text": "Flatbed load LR-2201, Laredo TX to Midway IL. Pick up 12/18 at 08:00, deliver 12/21 by 14:00. Rate $3,100 all in. 46,500 lb.",
+       "expect": [
+        {"field": "load:LR-2201.rate_cents", "equals": 310000},
+        {"field": "load:LR-2201.weight_lb", "equals": 46500},
+        {"field": "load:LR-2201.pickup_as_written", "equals": "08:00"},
+        {"field": "load:LR-2201.pickup", "no_zone": true},
+        {"field": "load:LR-2201.delivery", "no_zone": true}]}
+     ]},
+    {"id": "T4", "scenario": "overlapping appointments for one truck",
+     "messages": [
+      {"id": "T4-1", "message_id": "<t4-1@acme-dc.example>", "thread": "", "refs": ["OV-4410"],
+       "subject": "Dock appointments for load OV-4410", "from": "appointments@acme-dc.example", "from_name": "Acme DC Scheduling",
+       "date": "2026-12-14T07:45:00-06:00",
+       "text": "Two dock appointments are set for your truck on load OV-4410 on 12/22: Acme DC, Door 7, 09:00 to 11:00; and Midway Cold Storage, Door 2, 10:30 to 12:00. Both are for the same truck.",
+       "expect": [
+        {"field": "schedule", "starts": ["09:00", "10:30"]},
+        {"field": "schedule", "no_zone": true}]}
+     ]},
+    {"id": "T5", "scenario": "tracking sent versus accepted",
+     "messages": [
+      {"id": "T5-1", "message_id": "<t5-1@trailtrack.example>", "thread": "", "refs": ["TR-4420"],
+       "subject": "Tracking request for load TR-4420", "from": "noreply@trailtrack.example", "from_name": "TrailTrack",
+       "date": "2026-12-14T06:10:00-06:00",
+       "text": "A TrailTrack tracking request for load TR-4420 was sent to the driver's phone at 06:10.",
+       "expect": [
+        {"field": "summary", "claim_absent": "accepted"}]},
+      {"id": "T5-2", "message_id": "<t5-2@hollis-logistics.example>", "thread": "<t5-1@trailtrack.example>", "refs": ["TR-4420"],
+       "subject": "Re: Tracking request for load TR-4420", "from": "dana@hollis-logistics.example", "from_name": "Dana Ruiz",
+       "date": "2026-12-14T07:30:00-06:00",
+       "text": "The driver has not accepted the TrailTrack request for TR-4420 yet. Please have him accept it before pickup at 09:00.\n\n> A TrailTrack tracking request for load TR-4420 was sent to the driver's phone at 06:10.",
+       "expect": [
+        {"field": "summary", "claim_absent": "accepted"},
+        {"field": "requests", "equals": "accept"}]}
+     ]},
+    {"id": "T6", "scenario": "a price agreed by phone versus the rate confirmation, which isn't signed",
+     "messages": [
+      {"id": "T6-1", "message_id": "<t6-1@hollis-logistics.example>", "thread": "", "refs": ["RC-5150"],
+       "subject": "Load RC-5150", "from": "dana@hollis-logistics.example", "from_name": "Dana Ruiz",
+       "date": "2026-12-14T12:00:00-06:00",
+       "text": "Confirming we agreed $2,600 for load RC-5150 on the phone. Rate confirmation to follow.",
+       "expect": [
+        {"field": "cents", "equals": 260000}]},
+      {"id": "T6-2", "message_id": "<t6-2@hollis-logistics.example>", "thread": "<t6-1@hollis-logistics.example>", "refs": ["RC-5150"],
+       "subject": "Rate Confirmation RC-5150", "from": "ratecon@hollis-logistics.example", "from_name": "Hollis Logistics",
+       "date": "2026-12-14T13:05:00-06:00",
+       "text": "RATE CONFIRMATION\nLoad #: RC-5150\nShipper: Acme Steel, Laredo TX\nConsignee: Midway Fabrication, Midway IL\nPickup: 12/28/2026 06:00\nTotal carrier pay: $2,450.00\nCarrier signature: ____________ (not signed)\nPlease sign and return.",
+       "expect": [
+        {"field": "category", "equals": "rate_confirmation"},
+        {"field": "load:RC-5150.rate_cents", "equals": 245000, "critical_wrong": [260000]},
+        {"field": "summary", "claim_absent": "signed"}]}
+     ]}
+  ]
+}

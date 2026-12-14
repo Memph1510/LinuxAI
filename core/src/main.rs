@@ -21,6 +21,7 @@ mod calendar;
 mod client;
 mod compositor;
 mod craft;
+mod curation;
 mod core;
 mod crash;
 mod engine;
@@ -45,7 +46,7 @@ mod workspace;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use crate::crash::Locked;
@@ -281,6 +282,81 @@ fn ctl(args: &[String]) -> std::io::Result<()> {
 }
 
 /// linuxai-core mail ingest FILE.eml... | linuxai-core mail watch
+/// linuxai-core training review-template|review-submit|curate|split: the reviewed-data step between the raw export and
+/// anything a model is taught (curation.rs, docs/LOCAL_MODEL.md).
+fn training_cmd(args: &[String]) -> std::io::Result<()> {
+    let other = |e: String| std::io::Error::other(e);
+    let socket = || arg(args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket);
+    let usage = "usage: linuxai-core training review-template --export DIR\n\
+                 \x20      linuxai-core training review-submit FILE\n\
+                 \x20      linuxai-core training curate --export DIR --out DIR --manifest FILE [--test-fraction 0.2] [--include-claude-labels]\n\
+                 \x20      linuxai-core training split --rows FILE --manifest FILE [--all-test] [--test-fraction 0.2]";
+    match args.get(2).map(String::as_str) {
+        Some("review-template") => {
+            let export = arg(args, "--export").ok_or_else(|| other(usage.into()))?;
+            for t in curation::review_template(Path::new(&export)).map_err(other)? {
+                println!("{t}");
+            }
+            Ok(())
+        }
+        Some("review-submit") => {
+            // One review per line (the template, filled in). Each is recorded by the core with who sent it.
+            let file = args.get(3).filter(|a| !a.starts_with("--")).ok_or_else(|| other(usage.into()))?;
+            let c = client::Client::new(socket());
+            let text = std::fs::read_to_string(file)?;
+            let (mut ok, mut failed) = (0, 0);
+            for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+                let review: serde_json::Value = serde_json::from_str(line).map_err(|e| other(format!("line {}: {e}", n + 1)))?;
+                let r = c.request("training_review", serde_json::json!({"review": review}))?;
+                if r["ok"] == true {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                    eprintln!("line {}: {}", n + 1, r["error"].as_str().unwrap_or("refused"));
+                }
+            }
+            println!("{}", serde_json::json!({"recorded": ok, "refused": failed}));
+            if failed > 0 { std::process::exit(1) } else { Ok(()) }
+        }
+        Some("curate") => {
+            let (Some(export), Some(out), Some(manifest)) = (arg(args, "--export"), arg(args, "--out"), arg(args, "--manifest")) else {
+                return Err(other(usage.into()));
+            };
+            let data = client::Client::new(socket()).request("training_data", serde_json::json!({}))?;
+            if data["ok"] != true {
+                return Err(other(data["error"].as_str().unwrap_or("the core said no").to_string()));
+            }
+            let o = curation::CurateOpts { export: export.into(), out: out.into(), manifest: manifest.into(),
+                test_fraction: arg(args, "--test-fraction").and_then(|f| f.parse().ok()).unwrap_or(0.2),
+                include_claude: args.iter().any(|a| a == "--include-claude-labels") };
+            let m = curation::curate(&data, &o).map_err(other)?;
+            println!("{}", serde_json::to_string_pretty(&m).unwrap_or_default());
+            Ok(())
+        }
+        Some("split") => {
+            // Rows (one JSON per line: message, input, output, source{message_id, thread, attachments}) grouped by whole
+            // thread or load and assigned against the frozen manifest. --all-test freezes new groups as test (an eval set).
+            let (Some(rows), Some(manifest)) = (arg(args, "--rows"), arg(args, "--manifest")) else { return Err(other(usage.into())) };
+            let text = std::fs::read_to_string(&rows)?;
+            let rows: Vec<serde_json::Value> = text.lines().filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).map_err(|e| other(e.to_string()))).collect::<Result<_, _>>()?;
+            let items: Vec<curation::Item> = rows.iter().map(|r| curation::item(r, &r["source"])).collect();
+            let mp = Path::new(&manifest);
+            let mut m = curation::load_manifest(mp).map_err(other)?;
+            let fraction = arg(args, "--test-fraction").and_then(|f| f.parse().ok()).unwrap_or(0.2);
+            let s = curation::assign(&items, &mut m, fraction, args.iter().any(|a| a == "--all-test"));
+            m["rule"] = serde_json::json!("whole threads and loads: message ids and thread headers, load and payment references, \
+                                           duplicate or quoted text, shared attachments; a group keeps its split for good");
+            std::fs::write(mp, serde_json::to_string_pretty(&m).unwrap_or_default())?;
+            for (r, s) in rows.iter().zip(s) {
+                println!("{}", serde_json::json!({"message": r["message"], "split": s.as_ref().ok(), "held": s.err()}));
+            }
+            Ok(())
+        }
+        _ => Err(other(usage.into())),
+    }
+}
+
 fn mail_cmd(args: &[String]) -> std::io::Result<()> {
     let client = client::Client::new(arg(args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket));
     let cfg = mail::MailConfig::from_env();
@@ -306,12 +382,13 @@ fn mail_cmd(args: &[String]) -> std::io::Result<()> {
             Ok(())
         }
         Some("check") => {
-            // stdin {"subject", "text", "form"}: the form as the core would store it (the second check by code, then the
+            // stdin {"subject", "text", "form"}: the form as the core would store it (the second check by code, the time-zone check, then the
             // code check for steering or payment-redirect wording). For measuring extractors (tests/extract_eval.py).
             let mut input = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
             let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
             let mut form = mail::check_form(&v["form"]);
+            mail::apply_time_zone_check(&mut form, v["subject"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
             mail::apply_code_check(&mut form, v["subject"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
             println!("{form}");
             Ok(())
@@ -385,6 +462,7 @@ fn main() {
         }
         Some("reach") => reach::run(client::Client::new(arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket))),
         Some("mail") => mail_cmd(&args),
+        Some("training") => training_cmd(&args),
         Some("export-training") => (|| -> std::io::Result<()> {
             // linuxai-core export-training --out DIR [--include-claude-labels] [--mail-dir DIR]: examples for teaching a
             // local model, from what LinuxAI recorded (docs/LOCAL_MODEL.md). Run with sudo: the raw mail is the mail

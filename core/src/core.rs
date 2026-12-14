@@ -591,6 +591,9 @@ impl Core {
             // What a local model could be taught from (linuxai-core export-training): the human's, not the AI's to take.
             "training_data" if req["_peer_ai"] == true => json!({"ok": false, "error": "the training data is the human's to export"}),
             "training_data" => crate::training::gather(&self.mem),
+            // A human review of an exported reading (docs/LOCAL_MODEL.md): recorded with who sent it; never the AI's.
+            "training_review" if req["_peer_ai"] == true => json!({"ok": false, "error": "reviews of training data are the human's"}),
+            "training_review" => crate::curation::record_review(&self.mem, req),
             "object" => match self.mem.object(req["id"].as_str().unwrap_or("")) {
                 Some(o) => json!({"ok": true, "object": o}),
                 None => json!({"ok": false, "error": "no such object"}),

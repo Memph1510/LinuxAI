@@ -105,7 +105,8 @@ pub fn is_organ(peer: Option<u32>) -> bool {
 
 /// Records only the core and its organs write (`store` refuses them too), and the fields that say where a record came
 /// from or what the human said. Everyone else (the AI, from any account) stores ordinary records and outside facts.
-pub const SYSTEM_TYPES: &[&str] = &["agreement", "habit", "job", "thread", "message", "sent_message", "system", "correspondent"];
+pub const SYSTEM_TYPES: &[&str] = &["agreement", "habit", "job", "thread", "message", "sent_message", "system", "correspondent",
+                                    "training_review"];
 pub const PROVENANCE: &[&str] = &["source", "trust", "superseded_by", "corrects", "confirmed_by_human", "reliability", "checks", "by"];
 
 /// May this requester write these fields on a record of this type (`existing`: the record being changed, if any)?

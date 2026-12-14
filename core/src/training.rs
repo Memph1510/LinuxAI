@@ -30,8 +30,11 @@ pub fn gather(mem: &Memory) -> Value {
         .map(|m| {
             let id = m["id"].as_str().unwrap_or("").to_string();
             let (confirmed, contradicted) = mem.verdicts_for_message(&id);
+            // Thread metadata for the reviewed-data split (curation.rs); the export files don't carry it.
+            let atts: Vec<Value> = m["attachments"].as_array().cloned().unwrap_or_default().iter().filter_map(|a| a["sha256"].as_str().map(|s| json!(s))).collect();
             json!({"id": id, "raw": m["source"]["raw_sha256"], "reading": m["reading"], "received": m["created"],
-                   "confirmed": confirmed, "contradicted": contradicted})
+                   "confirmed": confirmed, "contradicted": contradicted,
+                   "source": {"message_id": m["source"]["message_id"], "thread": m["source"]["thread"], "attachments": atts}})
         })
         .collect();
     let answers: Vec<Value> = mem.events_of_kind("plan.answered").into_iter().map(|e| {
@@ -40,7 +43,8 @@ pub fn gather(mem: &Memory) -> Value {
         d
     }).collect();
     let cases = mem.objects_query("case", "", vec![], false, None, |_| true);
-    json!({"ok": true, "messages": messages, "answers": answers, "cases": cases})
+    let reviews = mem.objects_query("training_review", "", vec![], false, None, |_| true);
+    json!({"ok": true, "messages": messages, "answers": answers, "cases": cases, "reviews": reviews})
 }
 
 pub struct Opts {
