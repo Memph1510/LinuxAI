@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: AI layer (Python) tests
-        run: pip install -e . pytest && pytest -q
+        run: pip install -e . pytest && pytest -q -rs
 
   # Known vulnerabilities in dependencies: a reported vulnerability fails the build. "Unmaintained" notices
   # (chrono, chrono-tz today) are warnings, printed but not failing.
