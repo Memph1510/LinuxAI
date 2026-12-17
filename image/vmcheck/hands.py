@@ -45,16 +45,21 @@ def main():
     if os.path.exists(out):
         os.remove(out)
     env = dict(os.environ, XDG_RUNTIME_DIR=run, WAYLAND_DISPLAY=display)
-    subprocess.Popen(["runuser", "-u", "linuxai", "--", "foot", "--title", "handtest", "sh", "-c", f"cat > {out}"],
-                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    win = None
+    env["HOME"] = "/home/linuxai"
+    log = open("/tmp/hands-foot.log", "w")  # noqa: SIM115 (kept open for the terminal's lifetime)
+    term = subprocess.Popen(["runuser", "-u", "linuxai", "--", "foot", "--title", "handtest", "sh", "-c", f"cat > {out}"],
+                            env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    win, seen = None, []
     for _ in range(60):
-        win = next((w for w in ask({"op": "windows"}).get("windows", []) if w.get("title") == "handtest"), None)
+        seen = ask({"op": "windows"}).get("windows", [])
+        win = next((w for w in seen if w.get("title") == "handtest"), None)
         if win:
             break
         time.sleep(2)
     if not win:
-        print("no test window")
+        # Say why, so a failed run can be read from the boot log.
+        print("no test window", "display", display, "terminal", "running" if term.poll() is None else f"exited {term.returncode}",
+              "windows", [(w.get("app"), w.get("title")) for w in seen], "log", Path("/tmp/hands-foot.log").read_text()[-300:])
         return
     x = win["at"][0] + win["size"][0] // 2
     y = win["at"][1] + win["size"][1] // 2
