@@ -172,7 +172,7 @@ Excel, PowerPoint, OpenDocument and PDF files as text; files the AI writes carry
 (`user.linuxai.*` extended attributes) and a `file.changed` event; `files` labels, finds, exports Markdown to Word
 and CSV to Excel, and lists recent changes across files, windows, pages and plans. Standard library only.
 
-**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file: labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
+**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file (the look only after the human turns it on with `LINUXAI_LOOK=on`; until then nothing is sent): labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
 
 **Artifacts in the conversation (draft, Dec 2026):** the `artifact` tool makes a page, drawing or write-up that shows up in the conversation as a card and opens beside it (Made for you), kept with every version in `~/Artifacts/<name>/`. Pages run in a locked box: a sandboxed frame whose calls on the Workspace channel are dropped (only the page's own top-level script is honored), and a Workspace tab the browser organ keeps off the network entirely. See docs/ARTIFACTS.md.
 
