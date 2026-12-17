@@ -22,6 +22,19 @@ use crate::crash::Locked;
 /// What the Workspace page may ask the core: reading what to show, and answering as the human.
 const CORE_OPS: [&str; 8] = ["tasks", "task", "waiting", "answer", "events", "state", "models", "models_set"];
 
+/// What the Workspace page may ask the conversation service (`cortex converse`, running as the human): the
+/// conversation itself, the human's decisions in it, and the human's files as data.
+const TALK_OPS: [&str; 6] = ["say", "history", "decide", "stop", "files", "open"];
+
+/// The conversation service's socket: the human's own (in their runtime folder), never the AI account's.
+pub fn talk_socket() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("LINUXAI_TALK_SOCKET") {
+        return p.into();
+    }
+    let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    std::path::Path::new(&run).join("linuxai-talk.sock")
+}
+
 pub fn default_path() -> String {
     std::env::var("LINUXAI_WORKSPACE").unwrap_or_else(|_| "/usr/share/linuxai/workspace/index.html".into())
 }
@@ -156,6 +169,19 @@ impl Workspace {
                 }
                 core.request(op, fields).map_err(|e| e.to_string())
             }
+            "talk" => {
+                // The conversation, beside the files: forwarded to the human's own conversation service.
+                let op = req["request"]["op"].as_str().unwrap_or("");
+                if !TALK_OPS.contains(&op) {
+                    return Err(format!("the Workspace can't ask the conversation for {op:?}"));
+                }
+                let mut fields = req["request"].clone();
+                if let Value::Object(m) = &mut fields {
+                    m.remove("op");
+                }
+                crate::client::Client::new(talk_socket()).request(op, fields)
+                    .map_err(|e| format!("the conversation isn't running ({e})"))
+            }
             "pages" => {
                 let tabs: Vec<Value> = self.cdp.tabs().into_iter().filter(|t| t["tab"] != self.tab.as_str()).collect();
                 Ok(json!({"ok": true, "pages": tabs}))
@@ -277,6 +303,8 @@ mod tests {
         std::fs::write(dir.join("ws.html"), WS).unwrap();
         std::fs::write(dir.join("page.html"), PAGE).unwrap();
         fake_core(&dir.join("core.sock"));
+        fake_core(&dir.join("talk.sock"));
+        std::env::set_var("LINUXAI_TALK_SOCKET", dir.join("talk.sock"));
         let mut organ = Organ::new(bin, dir.join("profile"), true, Some(crate::client::Client::new(dir.join("core.sock"))));
         let ws_url = format!("file://{}", dir.join("ws.html").display());
         organ.workspace_url = ws_url.clone();
@@ -293,6 +321,14 @@ mod tests {
         assert_eq!(got["asked"]["op"], "waiting", "{got}");
         b.eval(&ws, r#"linuxai(JSON.stringify({id: 2, op: "core", request: {op: "submit", plan: {}}}))"#).unwrap();
         assert_eq!(wait_for(&b, &ws, "window.__r[2]")["ok"], false, "the Workspace can't submit plans");
+
+        // The conversation, through the same channel: forwarded to the human's conversation service (allowed ops only).
+        b.eval(&ws, r#"linuxai(JSON.stringify({id: 10, op: "talk", request: {op: "say", text: "find my truck photos"}}))"#).unwrap();
+        let got = wait_for(&b, &ws, "window.__r[10]");
+        assert_eq!(got["asked"]["op"], "say", "{got}");
+        assert_eq!(got["asked"]["text"], "find my truck photos", "{got}");
+        b.eval(&ws, r#"linuxai(JSON.stringify({id: 11, op: "talk", request: {op: "shell", cmd: "true"}}))"#).unwrap();
+        assert_eq!(wait_for(&b, &ws, "window.__r[11]")["ok"], false, "only the conversation's own requests");
 
         // A page shown inside the Workspace: live frames, and the human's clicks and typing reach the real page.
         let page = organ.handle(&json!({"op": "open", "url": format!("file://{}", dir.join("page.html").display())}));

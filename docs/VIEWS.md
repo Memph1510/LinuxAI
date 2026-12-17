@@ -3,6 +3,24 @@
 > Status: **draft for discussion**, based on your mock-up. Clickable prototype: `prototypes/workspace.html`
 > (published as a private artifact).
 
+## The Workspace today: chat first (Dec 2026)
+
+The Workspace opens on the conversation, like the Claude app, with your files beside it.
+
+| Column | Shows |
+|---|---|
+| **Your files** (left) | Your newest files, or what a search finds. Search matches labels and what the AI saw in a photo or heard in a video. A badge marks files the AI changed |
+| **Conversation** (middle) | What you said, what the AI said, its work (folded away), and cards for each step that needs you: **Go ahead**, **Skip**, **Always allow** for that kind of command, or edit the command first. Questions show their options as buttons. **Stop** ends the turn at once. Core questions that need you sit on top |
+| **Panels** (right) | **Document**: the open file shown as data (text and tables, a photo, a video's tracks and transcript), with "Ask about this file". **Page**, **Work**, **Happening** and **Models** are the views that were already there |
+
+Behind it, `cortex converse` (user service `linuxai-conversation`) is the same agent as the terminal, talking over
+`$XDG_RUNTIME_DIR/linuxai-talk.sock`. Only the human's own account can connect (mode 0600, and the uid is checked).
+The page reaches it through the browser organ's `talk` op, which passes on six operations only: `say`, `history`,
+`decide`, `stop`, `files` and `open`. `open` reads files under your home only. Typing while a step waits answers
+it: words to a question are the answer, and words to a command tell the AI what to do instead.
+
+The graph below is still the plan for longer tasks.
+
 ## What it has to do
 
 You see **results, tasks, decisions and the reasoning behind them**. You can click any of them and comment, and a

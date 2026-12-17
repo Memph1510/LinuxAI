@@ -174,6 +174,8 @@ and CSV to Excel, and lists recent changes across files, windows, pages and plan
 
 **Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file: labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
 
+**The Workspace is chat-first (draft, Dec 2026):** the conversation runs as the human's user service `linuxai-conversation` (`cortex converse`), and the Workspace page shows it beside a files view and a document view. The agent's words, work and confirmations go to the page through `ui.set_backend`, so the terminal and the page share one code path. The browser organ's `talk` op forwards only six operations to the conversation's socket. See docs/VIEWS.md. Boot check: image/vmcheck/talk.py.
+
 **A second independent review (2026-11-30, on Drive under `60_Review`)** found eleven more, mostly where one step
 succeeds and the next fails: partial rate confirmations filed as matches, the human's terms lost once a document
 changed an agreement's status, mail counted as in when the core had none of it, actions run without a journal entry,
