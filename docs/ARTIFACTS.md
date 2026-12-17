@@ -65,8 +65,8 @@ anything to a local listener, each on its own port.
   blocked and nothing is sent (CI's Chromium does). For a named address it would also look the name up, and a name
   lookup can carry a little data. Closing that fully means showing the Workspace in its own browser profile whose
   only route out goes nowhere (a dead proxy), so no lookup or connection ever leaves.
-- The organ's request guard doesn't reach a frame Chromium runs in its own process, so the page's content policy
-  is what holds there.
+- No test yet shows the organ's request guard catching a frame that Chromium runs in its own process (the guard
+  listens for those frames, but CI hasn't produced one), so the page's content policy is what's known to hold there.
 
 - An artifact that asks the AI something or keeps its own data between visits (the Claude app's "AI in the
   artifact"). It would need a narrow, separate channel just for that.
