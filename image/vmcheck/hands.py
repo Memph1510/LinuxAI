@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -32,6 +33,51 @@ def ask_as(user, req):
         return json.loads(out.stdout.strip().splitlines()[-1])
     except (IndexError, ValueError):
         return {"ok": False, "error": (out.stderr or out.stdout)[-200:]}
+
+
+def clear_point(win, run):
+    """A point inside the test window that isn't under the question cards (an earlier check leaves one up)."""
+    cards = []
+    for sig in glob.glob(f"{run}/hypr/*/.socket.sock") or glob.glob("/tmp/hypr/*/.socket.sock"):
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(5)
+            s.connect(sig)
+            s.sendall(b"j/layers")
+            data = b""
+            while chunk := s.recv(65536):
+                data += chunk
+            for mon in json.loads(data).values():
+                for level in mon.get("levels", {}).values():
+                    cards += [(l["x"], l["y"], l["w"], l["h"]) for l in level if l.get("namespace") == "linuxai-questions"]
+        except (OSError, ValueError, KeyError):
+            continue
+    (wx, wy), (ww, wh) = win["at"], win["size"]
+    for fx, fy in ((0.5, 0.5), (0.2, 0.8), (0.2, 0.2), (0.8, 0.8)):
+        x, y = wx + int(ww * fx), wy + int(wh * fy)
+        if not any(cx <= x < cx + cw and cy <= y < cy + ch for cx, cy, cw, ch in cards):
+            return x, y
+    return wx + ww // 2, wy + wh // 2
+
+
+def listen_binds(run):
+    """Hyprland's events for the human's keys and clicks (Esc, a click, Super+Esc), with when they came."""
+    heard = []
+
+    def follow(path):
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(path)
+            for line in s.makefile(errors="replace"):
+                if line.startswith("custom>>linuxai-"):
+                    heard.append((time.time(), line.strip()[len("custom>>linuxai-"):]))
+        except OSError:
+            return
+
+    for path in glob.glob(f"{run}/hypr/*/.socket2.sock") or glob.glob("/tmp/hypr/*/.socket2.sock"):
+        threading.Thread(target=follow, args=(path,), daemon=True).start()
+    time.sleep(0.5)
+    return heard
 
 
 def main():
@@ -63,11 +109,15 @@ def main():
         print("no test window", "display", display, "terminal", "running" if term.poll() is None else f"exited {term.returncode}",
               "windows", [(w.get("app"), w.get("title")) for w in seen], "log", Path("/tmp/hands-foot.log").read_text()[-300:])
         return
-    x = win["at"][0] + win["size"][0] // 2
-    y = win["at"][1] + win["size"][1] // 2
+    x, y = clear_point(win, run)
+    heard = listen_binds(run)
+    t0 = time.time()
+    states = {"before": ask({"op": "input"}).get("input")}
     moved = ask({"op": "move", "x": x, "y": y})
+    states["moved"] = ask({"op": "input"}).get("input")
     clicked = ask({"op": "click", "x": x, "y": y})
-    time.sleep(1)
+    states["clicked"] = ask({"op": "input"}).get("input")
+    time.sleep(3.5)  # past any hold from the click's own echo
     typed = ask({"op": "type", "text": "hands ok"})
     entered = ask({"op": "key", "key": "return"})
     got = ""
@@ -83,12 +133,15 @@ def main():
     after = ask({"op": "move", "x": x + 5, "y": y + 5})
     ai_click = ask_as("linuxai-ai", {"op": "click", "x": x, "y": y})
     subprocess.run(["pkill", "-f", f"cat > {out}"], capture_output=True, check=False)
+    # Details first (what Hyprland reported and when, the hands' state at each step, any refusals, short), then the
+    # line the boot test matches, so a failure's tail shows both.
+    short = {k: str(v.get("error"))[:60] for k, v in {"move": moved, "click": clicked, "type": typed, "key": entered,
+                                                       "resume": by_human, "after": after}.items() if not v.get("ok")}
+    print("at", (x, y), "heard", [(round(t - t0, 2), w) for t, w in heard], "states", states, "refused", short)
     print("moved", moved.get("ok"), "clicked", clicked.get("ok"), "typed", typed.get("ok") and entered.get("ok"),
           "line arrived", "hands ok" in got, "stopped", "stopped" in str(refused.get("error", "")),
           "AI can't resume", not by_ai.get("ok"), "human resumes", bool(by_human.get("ok")), "works again", after.get("ok"),
-          "AI needs an OK", "OK" in str(ai_click.get("error", "")),
-          *(f"[{k}: {v.get('error')}]" for k, v in {"move": moved, "click": clicked, "type": typed, "key": entered,
-                                                   "resume": by_human, "after": after}.items() if not v.get("ok")))
+          "AI needs an OK", "OK" in str(ai_click.get("error", "")))
 
 
 if __name__ == "__main__":
