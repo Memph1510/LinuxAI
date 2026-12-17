@@ -13,7 +13,8 @@
 //!   {"op":"windows"}  {"op":"active"}  {"op":"monitors"}
 //!   {"op":"focus","window":ADDR|"class":...}  {"op":"workspace","window":ADDR,"to":N}  {"op":"fullscreen","window":ADDR}
 //!   {"op":"float","window":ADDR}  {"op":"close","window":ADDR}  {"op":"effects","on":bool}
-//!   {"op":"shot","window"?:ADDR|"app"?:...}  → a screenshot to look at (grim), with its origin on screen
+//!   {"op":"shot","window"?:ADDR|"app"?:...,"x"?,"y"?,"w"?,"h"?,"scale"?}  → a screenshot to look at (grim), with
+//!     its origin on screen: the screen, a window, or an area of either (inside the window, cut to it)
 //!   {"op":"point","x","y","w","h","note"?,"magnify"?,"window"?|"app"?} → outline that area for the human, over any app
 //!     (magnify: also show it enlarged in a lens, for small print)
 
@@ -148,7 +149,7 @@ impl Organ {
                 Ok(json!({"ok": true, "window": a}))
             }
             "shot" => {
-                // A picture of the screen, or of one window, for the AI to look at (grim).
+                // A picture of the screen, of one window, or of an area of either, for the AI to look at (grim).
                 let geom = match addr(&req["window"]).or_else(|| (req["window"].is_null() && (req["app"].is_string() || req["class"].is_string())).then(|| self.target(req).ok()).flatten()) {
                     Some(a) => {
                         let list = self.hypr.json("clients").map_err(|e| e.to_string())?;
@@ -157,8 +158,19 @@ impl Organ {
                     }
                     None => None,
                 };
+                let n = |k: &str| req[k].as_f64();
+                let region = match (n("x"), n("y"), n("w"), n("h")) {
+                    (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+                    (None, None, None, None) => None,
+                    _ => return Err("x, y, w, h: give all four for an area (screen pixels, or inside the window given), or none".into()),
+                };
+                let geom = shot_area(geom, region)?;
+                let scale = n("scale").unwrap_or(1.0).clamp(0.25, 2.0);
                 let mut cmd = std::process::Command::new("grim");
                 cmd.args(["-t", "jpeg", "-q", "75"]);
+                if (scale - 1.0).abs() > f64::EPSILON {
+                    cmd.args(["-s", &format!("{scale}")]);
+                }
                 if let Some((x, y, w, h)) = geom {
                     cmd.args(["-g", &format!("{x},{y} {w}x{h}")]);
                 }
@@ -167,8 +179,8 @@ impl Organ {
                     return Err(format!("screenshot failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
                 }
                 let (ox, oy) = geom.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-                Ok(json!({"ok": true, "media_type": "image/jpeg", "data": b64(&o.stdout), "origin": [ox, oy],
-                          "note": "positions in this picture plus origin are screen positions, for point"}))
+                Ok(json!({"ok": true, "media_type": "image/jpeg", "data": b64(&o.stdout), "origin": [ox, oy], "scale": scale,
+                          "note": "positions in this picture, divided by scale, plus origin are screen positions, for point"}))
             }
             "point" => {
                 // Show the human what the AI means, over any app: an outline and a note, drawn by the screen's
@@ -366,8 +378,42 @@ pub fn run(socket: PathBuf, core: Option<Client>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The area of the screen a shot covers: a window, an area inside it, an area of the screen, or (None) everything.
+/// An area inside a window is cut to the window, so a shot of one app never shows its neighbours.
+fn shot_area(win: Option<(i64, i64, i64, i64)>, region: Option<(f64, f64, f64, f64)>) -> Result<Option<(i64, i64, i64, i64)>, String> {
+    let Some((rx, ry, rw, rh)) = region else { return Ok(win) };
+    if !(rw >= 1.0 && rh >= 1.0) || !rx.is_finite() || !ry.is_finite() {
+        return Err("the area needs a width and height of at least 1".into());
+    }
+    let (rx, ry, rw, rh) = (rx.round() as i64, ry.round() as i64, rw.round() as i64, rh.round() as i64);
+    match win {
+        None => Ok(Some((rx.max(0), ry.max(0), (rw - (0 - rx).max(0)).max(1), (rh - (0 - ry).max(0)).max(1)))),
+        Some((wx, wy, ww, wh)) => {
+            let (x0, y0) = (rx.clamp(0, ww), ry.clamp(0, wh));
+            let (x1, y1) = ((rx + rw).clamp(0, ww), (ry + rh).clamp(0, wh));
+            if x1 <= x0 || y1 <= y0 {
+                return Err(format!("that area is outside the window ({ww}x{wh})"));
+            }
+            Ok(Some((wx + x0, wy + y0, x1 - x0, y1 - y0)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shot_areas() {
+        use super::shot_area;
+        assert_eq!(shot_area(None, None), Ok(None));
+        assert_eq!(shot_area(Some((100, 50, 800, 600)), None), Ok(Some((100, 50, 800, 600))));
+        // An area inside a window is moved onto the screen and cut to the window.
+        assert_eq!(shot_area(Some((100, 50, 800, 600)), Some((10.0, 20.0, 300.0, 40.0))), Ok(Some((110, 70, 300, 40))));
+        assert_eq!(shot_area(Some((100, 50, 800, 600)), Some((700.0, 580.0, 300.0, 100.0))), Ok(Some((800, 630, 100, 20))));
+        assert!(shot_area(Some((100, 50, 800, 600)), Some((900.0, 0.0, 50.0, 50.0))).is_err());
+        assert!(shot_area(None, Some((0.0, 0.0, 0.0, 10.0))).is_err());
+        assert_eq!(shot_area(None, Some((-10.0, 5.0, 100.0, 50.0))), Ok(Some((0, 5, 90, 50))));
+    }
+
     use super::*;
     use std::sync::Mutex;
 
