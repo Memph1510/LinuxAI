@@ -42,6 +42,22 @@ Inside the graphical session the AI has a `screen` tool: the windows that are op
 where your pointer is (what "this" means outside the browser), screenshots to look at, pointing at things in any
 app while it talks, and arranging windows. Screenshots count as outside information, like web pages and email.
 
+### Eyes for apps it can't read as data (Dec 2026)
+
+Most of what the AI works on is data: files, pages, mail. For a desktop app, a game's menu or a remote screen it
+has three ways to see, cheapest first, and none needs a graphics card:
+
+| op | What happens | Cost |
+|---|---|---|
+| `read {window \| app, x?, y?, w?, h?}` | The words in that window or area, read on this machine (Tesseract), each with its box on screen. The AI points at or clicks the middle of a box | Nothing leaves the machine; a few hundred tokens of text |
+| `look {window \| app, area?, question}` | Just that area goes to the small looking model (`looking_at_screen` in the Models panel, Haiku by default), which answers the question in words | One small picture to a small model |
+| `shot {window? \| app?, area?, scale?}` | The picture itself, for the main model, cut to the area (never past the window's edge) and scaled down if asked | A picture to the main model |
+
+The compositor organ's `shot` takes the area and scale; `read` and `look` are built on it (`linuxai/eyes.py`).
+What's on screen is outside information either way. The words are read with page mode 11 (sparse text), which
+suits menus, buttons and table cells better than prose mode. `LINUXAI_OCR_LANG` picks other languages if their
+Tesseract data is installed.
+
 ## Events the always-on layer shows
 
 | Event | Shown as |

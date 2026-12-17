@@ -379,7 +379,7 @@ async function openFile(path) {
 
 // ---- which model does what (yours to set) ----
 const jobName = { thinking: "Thinking with you", thinking_effort: "How hard it thinks", background: "Working behind the scenes",
-  reading_email: "Reading email", pictures: "Pictures (in order)", looking_at_files: "Looking at photos and video", speech_to_text: "Your voice to text", speaking: "Its voice" };
+  reading_email: "Reading email", pictures: "Pictures (in order)", looking_at_files: "Looking at photos and video", looking_at_screen: "Looking at other apps", speech_to_text: "Your voice to text", speaking: "Its voice" };
 async function loadModels() {
   const r = await core({ op: "models" });
   $("models").innerHTML = (r.jobs || []).map((j) => `<label class="mrow"><b>${esc(jobName[j.job] || j.job)}</b>
@@ -553,7 +553,8 @@ const DEMO = {
     models: { ok: true, jobs: [
       { job: "thinking", uses: "claude-opus-5-5", from: "default", what: "the AI you talk with" },
       { job: "background", uses: "claude-sonnet-5-5", from: "your choice", what: "the AI working behind the scenes" },
-      { job: "looking_at_files", uses: "claude-haiku-5-5", from: "default", what: "the one look at each photo, video or recording when it's saved" }] },
+      { job: "looking_at_files", uses: "claude-haiku-5-5", from: "default", what: "the one look at each photo, video or recording when it's saved" },
+      { job: "looking_at_screen", uses: "claude-haiku-5-5", from: "default", what: "a quick look at part of an app's window, when its text alone doesn't answer" }] },
   },
   pages: { ok: true, pages: [{ tab: "a", owner: "ai", title: "Compare SUVs", url: "https://drivelist.example/compare" }] },
   talk: {
