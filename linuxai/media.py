@@ -586,13 +586,25 @@ def due(roots: list[Path], settled: float = 15.0, scan: int = 20_000, can_look: 
     return out
 
 
+def look_mode() -> str:
+    """off: the looker does nothing. local (the default): transcripts only, made on this machine; nothing is sent.
+    on: the human has said photos and videos in the watched folders may go to the model for a look."""
+    raw = os.environ.get("LINUXAI_LOOK", "local").strip().lower()
+    if raw in ("off", "0", "no", "false"):
+        return "off"
+    return "on" if raw in ("on", "1", "yes", "true") else "local"
+
+
 def watch_once(core: Any = None, client: Any = None, model: str = "", daily: int | None = None) -> int:
-    """One pass over the watched folders. Transcripts are made on this machine whatever happens; a look needs the
-    API key and stays under the daily limit. Returns how many files were understood."""
-    if os.environ.get("LINUXAI_LOOK", "on").lower() in ("off", "0", "no"):
+    """One pass over the watched folders. Transcripts are made on this machine whatever happens. A look sends the
+    photo, or a video's frames and the start of its transcript, to a model: only once the human has turned looks on
+    (LINUXAI_LOOK=on), with an API key, and under the daily limit. Returns how many files were understood."""
+    mode = look_mode()
+    if mode == "off":
         return 0
     daily = int(os.environ.get("LINUXAI_LOOK_DAILY", "300")) if daily is None else daily
-    can_look = client is not None or bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    has_key = client is not None or bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    can_look = mode == "on" and has_key
     n = 0
     for p in due(look_dirs(), can_look=can_look):
         count, _ = _count_today()
