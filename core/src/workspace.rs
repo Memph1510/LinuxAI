@@ -59,8 +59,6 @@ pub struct Workspace {
     url: String,
     /// The tab being shown inside the Workspace, and its screencast session.
     watched: Mutex<Option<(String, String)>>,
-    /// The page's own top-level script (its main frame's default context): the only one whose calls are honored.
-    main: Mutex<HashSet<i64>>,
     /// Frames and workers inside the Workspace that Chromium runs on their own (an artifact's frame can be one):
     /// their sessions, kept off the network like the page.
     inner: Mutex<HashSet<String>>,
@@ -71,10 +69,13 @@ fn local_only(url: &str) -> bool {
     ["file:", "data:", "blob:", "about:"].iter().any(|s| url.starts_with(s))
 }
 
-/// Whether a JavaScript context Chromium reports is the Workspace page's own top-level script: the main frame (its id
-/// is the tab's) and the page's default world, not a frame inside it or an extension's world.
-fn is_main_context(tab: &str, ctx: &Value) -> bool {
-    ctx["auxData"]["frameId"].as_str() == Some(tab) && ctx["auxData"]["isDefault"].as_bool() == Some(true)
+/// Asked in the context a call came from: is it the page's own top level? `window` and `top` can't be redefined by
+/// a page, so a frame inside (an artifact in its box) can't answer yes.
+const TOP_CHECK: &str = "window === top";
+
+/// Whether Chromium's answer to TOP_CHECK says yes (and nothing went wrong).
+fn says_top(reply: &Value) -> bool {
+    reply.get("exceptionDetails").is_none() && reply["result"]["value"] == json!(true)
 }
 
 impl Workspace {
@@ -101,7 +102,6 @@ impl Workspace {
         };
         b.set_owner(&tab, "workspace");
         let session = b.session(&tab)?;
-        // Listening before Runtime.enable, so the page's contexts (reported as they're made) aren't missed.
         let rx = b.listen();
         b.call("Runtime.enable", json!({}), Some(&session))?;
         b.call("Runtime.addBinding", json!({"name": "linuxai"}), Some(&session))?;
@@ -110,7 +110,7 @@ impl Workspace {
         b.settle(&tab);
         let w = Arc::new(Workspace { cdp: b.clone(), core: organ.core.as_ref().map(|c| crate::client::Client::new(c.path.clone())),
                                      tab: tab.clone(), session, url: url.to_string(), watched: Mutex::new(None),
-                                     main: Mutex::new(HashSet::new()), inner: Mutex::new(HashSet::new()) });
+                                     inner: Mutex::new(HashSet::new()) });
         w.clone().listen(rx);
         // Off the network, the page and anything inside it (after the page itself has loaded, with the listener
         // running to let local loads through).
@@ -127,18 +127,6 @@ impl Workspace {
             for ev in rx {
                 let sid = ev["sessionId"].as_str().unwrap_or("");
                 match ev["method"].as_str().unwrap_or("") {
-                    "Runtime.executionContextCreated" if sid == self.session => {
-                        let ctx = &ev["params"]["context"];
-                        if let Some(id) = ctx["id"].as_i64().filter(|_| is_main_context(&self.tab, ctx)) {
-                            self.main.lk().insert(id);
-                        }
-                    }
-                    "Runtime.executionContextDestroyed" if sid == self.session => {
-                        if let Some(id) = ev["params"]["executionContextId"].as_i64() {
-                            self.main.lk().remove(&id);
-                        }
-                    }
-                    "Runtime.executionContextsCleared" if sid == self.session => self.main.lk().clear(),
                     "Target.attachedToTarget" if sid == self.session || self.inner.lk().contains(sid) => {
                         // A frame (or worker) inside the Workspace that runs on its own: off the network too, before
                         // it runs anything.
@@ -178,14 +166,17 @@ impl Workspace {
                         if self.cdp.url_of(&self.tab).as_deref() != Some(self.url.as_str()) {
                             continue;
                         }
-                        // And only its own top-level script: an artifact's frame inside it can't speak for the human.
                         let from = ev["params"]["executionContextId"].as_i64();
-                        if !from.is_some_and(|c| self.main.lk().contains(&c)) {
-                            continue;
-                        }
                         let me = self.clone();
                         let payload = ev["params"]["payload"].as_str().unwrap_or("").to_string();
                         std::thread::spawn(move || {
+                            // And only its own top-level script: an artifact's frame inside it can't speak for the human.
+                            let Some(ctx) = from else { return };
+                            let asked = me.cdp.call("Runtime.evaluate", json!({"expression": TOP_CHECK, "contextId": ctx,
+                                                                                "returnByValue": true}), Some(&me.session));
+                            if !asked.is_ok_and(|r| says_top(&r)) {
+                                return;
+                            }
                             let req: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
                             let out = me.handle(&req);
                             me.call_page("linuxaiReply", &[req["id"].clone(), out]);
@@ -375,11 +366,11 @@ mod tests {
 
     #[test]
     fn only_the_pages_own_script_is_the_workspace() {
-        let tab = "ABC123";
-        assert!(is_main_context(tab, &json!({"id": 1, "auxData": {"frameId": "ABC123", "isDefault": true}})));
-        assert!(!is_main_context(tab, &json!({"id": 2, "auxData": {"frameId": "FRAME9", "isDefault": true}})), "a frame inside");
-        assert!(!is_main_context(tab, &json!({"id": 3, "auxData": {"frameId": "ABC123", "isDefault": false}})), "another world");
-        assert!(!is_main_context(tab, &json!({"id": 4})));
+        assert!(says_top(&json!({"result": {"type": "boolean", "value": true}})));
+        assert!(!says_top(&json!({"result": {"type": "boolean", "value": false}})), "a frame inside");
+        assert!(!says_top(&json!({"result": {"type": "string", "value": "true"}})));
+        assert!(!says_top(&json!({"result": {"value": true}, "exceptionDetails": {"text": "x"}})));
+        assert!(!says_top(&json!({})));
     }
 
     #[test]
@@ -417,6 +408,7 @@ mod tests {
         assert_eq!(organ.handle(&json!({"op": "go", "tab": ws, "url": "about:blank"}))["ok"], false, "the AI can't drive the Workspace");
 
         // The page asks the core (allowed ops only) through its private channel.
+        assert_eq!(b.eval(&ws, "typeof linuxai").unwrap(), "function", "the channel is in the page");
         b.eval(&ws, r#"linuxai(JSON.stringify({id: 1, op: "core", request: {op: "waiting"}}))"#).unwrap();
         let got = wait_for(&b, &ws, "window.__r[1]");
         assert_eq!(got["asked"]["op"], "waiting", "{got}");
