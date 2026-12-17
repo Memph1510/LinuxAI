@@ -25,7 +25,49 @@ Started by the Hyprland session. Talks to Hyprland's control and event sockets.
 - `shot {window? | app?}`: a screenshot for the AI to look at (grim), with its origin on screen
 - `point {x, y, w, h, note?, window? | app?}`: outline an area for you, over any app (screen coordinates, or inside
   a window); the always-on layer draws it
-- Events to the core: `screen.focus`, `screen.window.opened`, `screen.window.closed`
+- The AI's hands (below): `move`, `click`, `drag`, `scroll`, `key`, `type`, and `input`, `stop`, `resume`
+- Events to the core: `screen.focus`, `screen.window.opened`, `screen.window.closed`, `screen.input.stopped`,
+  `screen.input.resumed`
+
+## The AI's hands: your mouse and keyboard, shared
+
+For apps that have no better way in (the browser has its own, files and commands have theirs), the AI can use the
+mouse and keyboard like you would (`core/src/hands.rs`):
+
+- `move {x, y}`, `click {x, y, button?, count?}`, `drag {x, y, to_x, to_y}`, `scroll {x, y, dy?, dx?}`: screen
+  coordinates, or inside the window given. The pointer is moved by Hyprland itself (`hl.dsp.cursor.move`); buttons
+  and the wheel go through Wayland's virtual pointer (`zwlr_virtual_pointer_v1`).
+- `key {key}` ("ctrl+s", "enter", "alt+f4") and `type {text}` go to the focused window, through Wayland's virtual
+  keyboard (`zwp_virtual_keyboard_v1`) with a keymap made for exactly the keys needed, so any character types
+  whatever your own layout. Focus is checked again every 16 keys; if it moved, typing stops there.
+- No portal, no root, no uinput: the compositor organ already runs in your session.
+
+**Your OK, per app.** Using an app this way acts as you would there (in a terminal it runs commands as you), so the
+first time per app the AI asks: a plan with the `drive` verb (`app`: the window's app, or `screen` where there's
+none). Say always and it uses that app directly after. As with the browser, trust given while it works on your own
+things doesn't cover acting on what strangers sent, and the other way round. The app is the window under the
+pointer (floating windows first), or the focused window for keys. Moving the pointer alone needs no OK.
+
+**Never, whoever asks** (even an approved plan, even with "always" for everything): the Workspace, the LinuxAI
+session window (where you answer), and the question cards (the Quickshell layer `linuxai-questions`, while a
+question waits; if the core can't say, they count as waiting). The AI's keyboard never presses Super, which holds
+the screen's own shortcuts, and never sends Esc with a modifier.
+
+**You stay in charge.** You share one mouse and keyboard with it:
+
+| You | What happens |
+|---|---|
+| Move the mouse, click, or press Esc | Its hands wait until you've been still for 3 seconds; what it was doing ends there and anything it held is let go |
+| Esc twice within a second | Its hands stop until you turn them back on (`screen.input.stopped`); approved plans are refused too |
+| Super+Esc | Turns them back on (`screen.input.resumed`). The AI can't do this itself; your own account can (`resume` on the organ's socket) |
+
+Hyprland tells the organ about your Esc and clicks through non-consuming binds (`hyprland.lua`: they still reach
+your app) and the organ watches the pointer while the AI drives. The AI's own Esc and clicks come back the same
+way; for a third of a second after each, those are taken as its own.
+
+Not covered yet: typing on your keyboard (other than Esc) while it drives isn't noticed, a click with a modifier
+held isn't either, the stop is kept by the organ (restarting the session clears it), and a Workspace button to turn
+the hands back on is still to come. Checked with unit tests and a stand-in Hyprland; not yet on a real screen.
 
 ## Starting the screen
 
@@ -34,13 +76,15 @@ If the machine can't draw it (a VM without graphics acceleration, typically), it
 session and writes why to `~/.local/state/linuxai/screen.log`. `LINUXAI_SCREEN=text` always uses the text
 session.
 
-Keys for now: Super+Enter a LinuxAI session, Super+Q close, Super+F fullscreen, Super+arrows move focus.
+Keys for now: Super+Enter a LinuxAI session, Super+Q close, Super+F fullscreen, Super+arrows move focus; Esc twice
+stops the AI's mouse and keyboard, Super+Esc turns them back on.
 
 ## The AI's `screen` tool
 
 Inside the graphical session the AI has a `screen` tool: the windows that are open, the window you're in and
 where your pointer is (what "this" means outside the browser), screenshots to look at, pointing at things in any
-app while it talks, and arranging windows. Screenshots count as outside information, like web pages and email.
+app while it talks, arranging windows, and using the mouse and keyboard in an app you've said it may (above).
+Screenshots count as outside information, like web pages and email.
 
 ## Events the always-on layer shows
 

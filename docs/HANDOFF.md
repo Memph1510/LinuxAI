@@ -166,6 +166,10 @@ label through memory and files, mail isn't "verified" without our server's name,
 records and provenance, the core and mail never run as root (systemd does what needs root, for the core's account
 only), the journal never hands one step another's result, the AI's account emits no events, the human's agreements
 aren't overwritten, and a failed email is reported. Every review item is now fixed.
+**The AI's hands (draft, Dec 2026):** the screen organ can move, click, drag, scroll and type in any app through
+Wayland's virtual mouse and keyboard, gated per app like `browse` (`drive` verb); Esc twice stops it until the human
+presses Super+Esc; the human's own controls are never touched (docs/SCREEN.md, "The AI's hands"). Not yet run on a
+real screen.
 
 **A second independent review (2026-11-30, on Drive under `60_Review`)** found eleven more, mostly where one step
 succeeds and the next fails: partial rate confirmations filed as matches, the human's terms lost once a document

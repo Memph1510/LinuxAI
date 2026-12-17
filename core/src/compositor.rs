@@ -16,6 +16,16 @@
 //!   {"op":"shot","window"?:ADDR|"app"?:...}  → a screenshot to look at (grim), with its origin on screen
 //!   {"op":"point","x","y","w","h","note"?,"magnify"?,"window"?|"app"?} → outline that area for the human, over any app
 //!     (magnify: also show it enlarged in a lens, for small print)
+//!
+//! The AI's hands (see `hands.rs`): screen coordinates, or inside the window given (window|app):
+//!   {"op":"move","x","y"}  {"op":"click","x","y","button"?:"left|right|middle","count"?:1-3}
+//!   {"op":"drag","x","y","to_x","to_y"}  {"op":"scroll","x","y","dy"?:notches down,"dx"?:notches right}
+//!   {"op":"key","key":"ctrl+s"}  {"op":"type","text":"..."}  → into the focused window
+//!   {"op":"input"} → are the hands stopped or held?  {"op":"stop"}  {"op":"resume"} (the human only)
+//! Using an app's controls acts as the human would there: from anyone but the core, it needs the human's standing OK
+//! for that app (a `drive` mandate), otherwise a plan with the `drive` verb, which the core carries out naming the
+//! app. Never, from anyone: the human's own controls (the Workspace, the LinuxAI session window, the question cards).
+//! Esc twice stops the hands until the human resumes them (Super+Esc); touching the mouse or keyboard holds them.
 
 use crate::client::Client;
 use serde_json::{json, Value};
@@ -25,6 +35,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use crate::crash::Locked;
+use crate::hands::{self, Device, Heard};
+use std::sync::Mutex;
 
 /// Hyprland's sockets for the running instance.
 pub struct Hypr {
@@ -84,13 +96,41 @@ pub struct Organ {
     pub core: Option<Client>,
     /// The Workspace window already moved into the main spot (moved once only).
     pub promoted: std::sync::Mutex<Option<String>>,
+    /// The AI's virtual mouse and keyboard, made on first use (held for the length of one action).
+    pub hands: Mutex<Option<Box<dyn Device>>>,
+    /// Whether the human has stopped or is holding the AI's hands.
+    pub guard: Mutex<hands::Guard>,
 }
 
 fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
+type Area = (f64, f64, f64, f64);
+
+/// The ops that use the AI's hands.
+pub const INPUT_OPS: &[&str] = &["move", "click", "drag", "scroll", "key", "type"];
+
+/// The human's own controls: where they answer the AI. The AI's hands never touch them, whoever asks.
+fn humans_own(c: &Value) -> Option<&'static str> {
+    if c["title"] == "LinuxAI Workspace" {
+        return Some("the Workspace");
+    }
+    let session = c["class"].as_str().map(|k| k.eq_ignore_ascii_case("foot")).unwrap_or(false) && c["title"] == "LinuxAI";
+    let runs_session = c["pid"].as_i64().and_then(|p| std::fs::read(format!("/proc/{p}/cmdline")).ok())
+        .map(|b| String::from_utf8_lossy(&b).contains("linuxai-session")).unwrap_or(false);
+    (session || runs_session).then_some("the LinuxAI session window")
+}
+
+fn app_of(c: &Value) -> String {
+    c["class"].as_str().unwrap_or("").to_lowercase()
+}
+
 impl Organ {
+    pub fn new(hypr: Hypr, core: Option<Client>) -> Organ {
+        Organ { hypr, core, promoted: Default::default(), hands: Mutex::new(None), guard: Mutex::new(hands::Guard::default()) }
+    }
+
     /// The window the request names: by address, or the most recently used window of an app.
     fn target(&self, req: &Value) -> Result<String, String> {
         if let Some(a) = addr(&req["window"]) {
@@ -195,9 +235,301 @@ impl Organ {
                 self.hypr.lua("eval", &format!("hl.config({{ animations = {{ enabled = {on} }}, decoration = {{ blur = {{ enabled = {on} }}, shadow = {{ enabled = {on} }} }} }})"))?;
                 Ok(json!({"ok": true, "effects": on}))
             }
+            op if INPUT_OPS.contains(&op) => self.input(op, req),
+            "input" => Ok(json!({"ok": true, "input": self.guard.lk().state(hands::now())})),
+            "stop" => {
+                // Anyone may stop the hands (the AI too, if it sees it's going wrong).
+                let why = req["why"].as_str().filter(|_| req["_human"] == true).unwrap_or("stopped on request").to_string();
+                self.stop_hands(&why);
+                Ok(json!({"ok": true, "input": self.guard.lk().state(hands::now())}))
+            }
+            "resume" => {
+                // Only the human turns the hands back on: their own account, or their Super+Esc.
+                if req["_human"] != true {
+                    return Err("only the human can turn your mouse and keyboard back on (Super+Esc on their side)".into());
+                }
+                self.heard("resume");
+                Ok(json!({"ok": true, "input": self.guard.lk().state(hands::now())}))
+            }
             other => Err(format!("unknown compositor op {other:?}")),
         })();
         r.unwrap_or_else(err)
+    }
+
+    /// What the human did (from Hyprland's binds: "esc", "touch", "resume").
+    pub fn heard(&self, what: &str) {
+        let t = hands::now();
+        let got = self.guard.lk().human(what, t);
+        match got {
+            Heard::Stopped => self.after_stop("you pressed Esc twice"),
+            Heard::Resumed => self.tell_core("screen.input.resumed", json!({"by": "human"})),
+            Heard::Held | Heard::Nothing => {}
+        }
+    }
+
+    fn stop_hands(&self, why: &str) {
+        if self.guard.lk().stop(why, hands::now()) {
+            self.after_stop(why);
+        }
+    }
+
+    fn after_stop(&self, why: &str) {
+        // Whatever is held goes. (An action under way sees the stop at its next step and ends; it holds `hands`.)
+        if let Ok(mut h) = self.hands.try_lock() {
+            if let Some(d) = h.as_mut() {
+                d.release_all();
+            }
+        }
+        self.tell_core("screen.input.stopped", json!({"why": why}));
+    }
+
+    /// The monitors' areas (x, y, w, h in screen coordinates), and the workspaces showing on them.
+    fn screens(&self) -> Result<(Vec<Area>, Vec<i64>), String> {
+        let mons = self.hypr.json("monitors").map_err(|e| e.to_string())?;
+        let mut areas = Vec::new();
+        let mut shown = Vec::new();
+        for m in mons.as_array().into_iter().flatten() {
+            let scale = m["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+            let (w, h) = (m["width"].as_f64().unwrap_or(0.0), m["height"].as_f64().unwrap_or(0.0));
+            let (w, h) = if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) };
+            areas.push((m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0), w / scale, h / scale));
+            shown.extend(m["activeWorkspace"]["id"].as_i64());
+            shown.extend(m["specialWorkspace"]["id"].as_i64().filter(|id| *id != 0));
+        }
+        Ok((areas, shown))
+    }
+
+    /// The window under a point on screen (floating ones are on top), if any.
+    fn window_at(&self, x: f64, y: f64) -> Result<Option<Value>, String> {
+        let (_, shown) = self.screens()?;
+        let list = self.hypr.json("clients").map_err(|e| e.to_string())?;
+        let mut under: Vec<Value> = list.as_array().into_iter().flatten().filter(|c| {
+            let ws = c["workspace"]["id"].as_i64().unwrap_or(i64::MIN);
+            let (ax, ay) = (c["at"][0].as_f64().unwrap_or(0.0), c["at"][1].as_f64().unwrap_or(0.0));
+            let (w, h) = (c["size"][0].as_f64().unwrap_or(0.0), c["size"][1].as_f64().unwrap_or(0.0));
+            c["mapped"] != false && c["hidden"] != true && shown.contains(&ws) && x >= ax && y >= ay && x < ax + w && y < ay + h
+        }).cloned().collect();
+        under.sort_by_key(|c| (c["fullscreen"].as_i64().unwrap_or(0) == 0, c["floating"] != true, c["focusHistoryID"].as_i64().unwrap_or(i64::MAX)));
+        Ok(under.into_iter().next())
+    }
+
+    /// The AI's questions to the human, drawn over every app (the Quickshell layer `linuxai-questions`): no clicks there
+    /// while a question waits. If the core can't say, nothing there is clicked either.
+    fn on_question_cards(&self, x: f64, y: f64) -> Result<bool, String> {
+        let layers = self.hypr.json("layers").map_err(|e| e.to_string())?;
+        let mut hit = false;
+        for mon in layers.as_object().into_iter().flat_map(|m| m.values()) {
+            for level in mon["levels"].as_object().into_iter().flat_map(|l| l.values()) {
+                for l in level.as_array().into_iter().flatten() {
+                    let n = |k: &str| l[k].as_f64().unwrap_or(0.0);
+                    if l["namespace"] == "linuxai-questions" && x >= n("x") && y >= n("y") && x < n("x") + n("w") && y < n("y") + n("h") {
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if !hit {
+            return Ok(false);
+        }
+        let waiting = self.core.as_ref().and_then(|c| c.request("waiting", json!({})).ok());
+        Ok(match waiting {
+            Some(w) => w["plans"].as_array().map(|p| p.iter().any(|p| !p["wait"]["question"].is_null())).unwrap_or(true),
+            None => true,
+        })
+    }
+
+    /// Has the human given a standing OK for the AI's hands in this app?
+    fn trusted(&self, app: &str, outside: bool) -> bool {
+        let Some(c) = &self.core else { return false };
+        let Ok(r) = c.request("mandates", json!({})) else { return false };
+        crate::browser::covers(&r["mandates"], "drive", app, outside)
+    }
+
+    /// May the hands act in this window (or on no window: "screen")? The human's own controls never; otherwise the
+    /// app the core says the human approved, or one the human trusts the AI with.
+    fn may_use(&self, req: &Value, w: Option<&Value>, op: &str) -> Result<String, String> {
+        if let Some(own) = w.and_then(humans_own) {
+            return Err(format!("that's {own}, where the human answers you: your hands never touch it"));
+        }
+        let app = w.map(app_of).filter(|a| !a.is_empty()).unwrap_or_else(|| "screen".into());
+        if let Some(ok) = req["approved_app"].as_str() {
+            if !ok.eq_ignore_ascii_case(&app) {
+                return Err(format!("approved for {ok}, but this is {app}"));
+            }
+        } else if req["_gate"] == true && !self.trusted(&app, req["taint"] == "outside") {
+            return Err(format!("using the mouse and keyboard in {app} acts as the human would there: the first time it needs \
+                                their OK. Submit a plan with the `drive` verb (app: \"{app}\", op: \"{op}\", and the same arguments); \
+                                if they say always, you can act in {app} directly"));
+        }
+        Ok(app)
+    }
+
+    /// A point to act at: screen coordinates, or inside the window the request names. It must be on a screen.
+    fn point_of(&self, req: &Value, kx: &str, ky: &str) -> Result<(f64, f64), String> {
+        let (Some(mut x), Some(mut y)) = (req[kx].as_f64(), req[ky].as_f64()) else {
+            return Err(format!("{kx}, {ky}: where (screen pixels, or inside the window given)"));
+        };
+        if addr(&req["window"]).is_some() || req["app"].is_string() {
+            let a = self.target(req)?;
+            let list = self.hypr.json("clients").map_err(|e| e.to_string())?;
+            let c = list.as_array().and_then(|l| l.iter().find(|c| c["address"] == a.as_str()).cloned()).ok_or("no such window")?;
+            x += c["at"][0].as_f64().unwrap_or(0.0);
+            y += c["at"][1].as_f64().unwrap_or(0.0);
+        }
+        let (areas, _) = self.screens()?;
+        if !areas.iter().any(|(ax, ay, w, h)| x >= *ax && y >= *ay && x < ax + w && y < ay + h) {
+            return Err(format!("({x}, {y}) isn't on any screen"));
+        }
+        Ok((x.round(), y.round()))
+    }
+
+    fn may_act(&self) -> Result<(), String> {
+        self.guard.lk().may_act(hands::now())
+    }
+
+    /// Move the pointer (Hyprland draws it there and tells the app under it).
+    fn warp(&self, x: f64, y: f64) -> Result<(), String> {
+        {
+            let mut g = self.guard.lk();
+            let t = hands::now();
+            g.expected = Some((x, y));
+            g.moved_at = t;
+            g.last_input = t;
+        }
+        self.hypr.dispatch(&format!("hl.dsp.cursor.move({{ x = {x}, y = {y} }})"))
+    }
+
+    /// One action of the AI's hands. Checked once before it starts (stopped? whose window? trusted?), and between
+    /// every step for the human taking over; whatever is held is let go when it ends early.
+    fn input(&self, op: &str, req: &Value) -> Result<Value, String> {
+        self.may_act()?;
+        let mut slot = self.hands.lk();
+        if slot.is_none() {
+            *slot = Some(Box::new(hands::Wayland::connect()?));
+        }
+        let dev = slot.as_mut().expect("made above");
+        let r = self.act(op, req, dev.as_mut());
+        if r.is_err() {
+            dev.release_all();
+        }
+        if matches!(&r, Err(e) if e.starts_with("the screen dropped")) {
+            *slot = None; // made again next time
+        }
+        r
+    }
+
+    fn act(&self, op: &str, req: &Value, dev: &mut dyn Device) -> Result<Value, String> {
+        let step = || self.may_act();
+        match op {
+            "move" => {
+                let (x, y) = self.point_of(req, "x", "y")?;
+                self.warp(x, y)?;
+                Ok(json!({"ok": true, "at": [x, y]}))
+            }
+            "click" | "scroll" => {
+                let (x, y) = self.point_of(req, "x", "y")?;
+                let w = self.window_at(x, y)?;
+                if self.on_question_cards(x, y)? {
+                    return Err("that's where the human answers your questions: your hands never touch it".into());
+                }
+                let app = self.may_use(req, w.as_ref(), op)?;
+                self.warp(x, y)?;
+                hands::pause(30);
+                step()?;
+                if op == "scroll" {
+                    let down = req["dy"].as_i64().unwrap_or(0).clamp(-50, 50) as i32;
+                    let right = req["dx"].as_i64().unwrap_or(0).clamp(-50, 50) as i32;
+                    if down == 0 && right == 0 {
+                        return Err("dy (notches down, negative up) or dx (notches right, negative left)".into());
+                    }
+                    dev.scroll(down, right)?;
+                    return Ok(json!({"ok": true, "at": [x, y], "app": app}));
+                }
+                let b = hands::button(req["button"].as_str().unwrap_or("left"))?;
+                let count = req["count"].as_u64().unwrap_or(1).clamp(1, 3);
+                for i in 0..count {
+                    if i > 0 {
+                        hands::pause(60);
+                        step()?;
+                    }
+                    self.guard.lk().ours(false, true, hands::now());
+                    dev.button(b, true)?;
+                    hands::pause(30);
+                    dev.button(b, false)?;
+                }
+                Ok(json!({"ok": true, "at": [x, y], "app": app, "clicks": count}))
+            }
+            "drag" => {
+                let (x, y) = self.point_of(req, "x", "y")?;
+                let (tx, ty) = self.point_of(req, "to_x", "to_y")?;
+                for (px, py) in [(x, y), (tx, ty)] {
+                    if self.on_question_cards(px, py)? {
+                        return Err("that's where the human answers your questions: your hands never touch it".into());
+                    }
+                }
+                let from = self.window_at(x, y)?;
+                let to = self.window_at(tx, ty)?;
+                if let Some(own) = to.as_ref().and_then(humans_own) {
+                    return Err(format!("that's {own}, where the human answers you: your hands never touch it"));
+                }
+                let app = self.may_use(req, from.as_ref(), op)?;
+                let app_to = self.may_use(req, to.as_ref(), op)?;
+                self.warp(x, y)?;
+                hands::pause(30);
+                step()?;
+                self.guard.lk().ours(false, true, hands::now());
+                dev.button(0x110, true)?;
+                for i in 1..=12 {
+                    hands::pause(16);
+                    step()?;
+                    let f = i as f64 / 12.0;
+                    self.warp((x + (tx - x) * f).round(), (y + (ty - y) * f).round())?;
+                }
+                hands::pause(30);
+                self.guard.lk().ours(false, true, hands::now());
+                dev.button(0x110, false)?;
+                Ok(json!({"ok": true, "from": [x, y], "to": [tx, ty], "app": app, "to_app": app_to}))
+            }
+            "key" | "type" => {
+                let strokes = if op == "key" {
+                    vec![hands::combo(req["key"].as_str().ok_or("key: like \"ctrl+s\", \"enter\" or \"alt+f4\"")?)?]
+                } else {
+                    let text = req["text"].as_str().ok_or("text: what to type")?;
+                    if text.chars().count() > 4000 {
+                        return Err("at most 4000 characters at a time".into());
+                    }
+                    hands::text_strokes(text)?
+                };
+                // Keys go to the focused window: it's checked before the first key and again every few keys, in case
+                // focus moves (the human clicks elsewhere, or the pointer passes over another window).
+                let focused = || -> Result<Value, String> {
+                    let w = self.hypr.json("activewindow").map_err(|e| e.to_string())?;
+                    Ok(w)
+                };
+                let w0 = focused()?;
+                let w0 = (w0.get("address").is_some()).then_some(w0);
+                let app = self.may_use(req, w0.as_ref(), op)?;
+                let at = w0.as_ref().map(|w| w["address"].clone()).unwrap_or(Value::Null);
+                let (syms, idx) = hands::layout(&strokes);
+                dev.load_keys(&syms)?;
+                for (n, (s, i)) in strokes.iter().zip(idx).enumerate() {
+                    step()?;
+                    if n > 0 && n % 16 == 0 {
+                        let now_at = focused()?.get("address").cloned().unwrap_or(Value::Null);
+                        if now_at != at {
+                            return Err(format!("the focus moved away from {app} after {n} keys: stopped there"));
+                        }
+                    }
+                    self.guard.lk().ours(s.sym == hands::ESCAPE, false, hands::now());
+                    dev.key(i, s.mods, true)?;
+                    hands::pause(4);
+                    dev.key(i, s.mods, false)?;
+                    hands::pause(4);
+                }
+                Ok(json!({"ok": true, "app": app, "keys": strokes.len()}))
+            }
+            other => Err(format!("unknown input op {other:?}")),
+        }
     }
 
     fn tell_core(&self, kind: &str, data: Value) {
@@ -271,6 +603,11 @@ impl Organ {
             if let Ok(s) = UnixStream::connect(me.hypr.dir.join(".socket2.sock")) {
                 let mut last_focus = String::new();
                 for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    // Hyprland's binds for the human's Esc, clicks and Super+Esc (hyprland.lua).
+                    if let Some(what) = line.strip_prefix("custom>>linuxai-") {
+                        me.heard(what.trim());
+                        continue;
+                    }
                     if line.starts_with("openwindow>>") || line.starts_with("windowtitle") || line.starts_with("closewindow>>") {
                         me.tidy();
                     }
@@ -287,6 +624,21 @@ impl Organ {
                 }
             }
             std::thread::sleep(Duration::from_secs(2));
+        });
+    }
+
+    /// While the AI drives, the human moving the mouse takes it back (they share one pointer).
+    pub fn watch_pointer(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if me.guard.lk().expected.is_none() {
+                continue;
+            }
+            let Ok(p) = me.hypr.json("cursorpos") else { continue };
+            if let (Some(x), Some(y)) = (p["x"].as_f64(), p["y"].as_f64()) {
+                me.guard.lk().pointer_seen(x, y, hands::now());
+            }
         });
     }
 
@@ -331,6 +683,12 @@ pub fn default_socket() -> PathBuf {
 fn serve(organ: Arc<Organ>, stream: UnixStream) {
     let Ok(mut w) = stream.try_clone() else { return };
     let from_ai = crate::peer::is_ai(&stream); // the AI's account never acts as the human here either (review C1)
+    let uid = crate::peer::peer_uid(&stream);
+    // Only the core carries out what the human approved; everyone else's use of the hands is checked against their
+    // trust. The human is the account this organ runs as (the session's), and never the AI's.
+    let from_core = crate::peer::is_core(uid);
+    // SAFETY: geteuid has no preconditions.
+    let from_human = !from_ai && uid == Some(unsafe { libc::geteuid() });
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
         if line.trim().is_empty() {
             continue;
@@ -339,6 +697,17 @@ fn serve(organ: Arc<Organ>, stream: UnixStream) {
             .map(|mut r| {
                 if from_ai {
                     crate::peer::as_ai(&mut r);
+                }
+                if let Some(m) = r.as_object_mut() {
+                    m.remove("_gate");
+                    m.remove("_human");
+                    if !from_core || from_ai {
+                        m.remove("approved_app");
+                        m.insert("_gate".into(), json!(true));
+                    }
+                    if from_human {
+                        m.insert("_human".into(), json!(true));
+                    }
                 }
                 organ.handle(&r)
             })
@@ -352,8 +721,9 @@ fn serve(organ: Arc<Organ>, stream: UnixStream) {
 /// `linuxai-core compositor [--socket PATH] [--core SOCKET]`, started by the Hyprland session.
 pub fn run(socket: PathBuf, core: Option<Client>) -> std::io::Result<()> {
     let hypr = Hypr::from_env().ok_or_else(|| std::io::Error::other("not inside a Hyprland session (HYPRLAND_INSTANCE_SIGNATURE unset)"))?;
-    let organ = Arc::new(Organ { hypr, core, promoted: Default::default() });
+    let organ = Arc::new(Organ::new(hypr, core));
     organ.watch_events();
+    organ.watch_pointer();
     organ.follow_power();
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
@@ -404,7 +774,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lx-hypr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let asked = fake_hyprland(&dir);
-        let o = Organ { hypr: Hypr { dir: dir.clone() }, core: None, promoted: Default::default() };
+        let o = Organ::new(Hypr { dir: dir.clone() }, None);
 
         let w = o.handle(&json!({"op": "windows"}));
         assert_eq!(w["windows"][0]["app"], "foot", "most recently used first: {w}");
@@ -472,7 +842,8 @@ mod tests {
                 let _ = s.write_all(out.as_bytes());
             }
         });
-        let o = Organ { hypr: Hypr { dir: dir.clone() }, core: None, promoted: std::sync::Mutex::new(Some("0xc3".into())) };
+        let o = Organ::new(Hypr { dir: dir.clone() }, None);
+        *o.promoted.lk() = Some("0xc3".into());
         o.tidy();
         let got = asked.lk().clone();
         let page_moved = got.iter().position(|g| g.contains("0xa1") && g.contains("special:pages")).expect("page moved away");
@@ -480,6 +851,200 @@ mod tests {
         assert!(swap > page_moved);
         assert!(got.iter().any(|g| g == r#"dispatch hl.dsp.focus({ window = "address:0xc3" })"#));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in screen for the AI's hands: Hyprland's answers, and a core that knows the human's standing OKs,
+    /// whether a question waits, and records the events it's told.
+    struct Stage {
+        dir: PathBuf,
+        asked: Arc<Mutex<Vec<String>>>,
+        hands: Arc<Mutex<Vec<String>>>,
+        told: Arc<Mutex<Vec<Value>>>,
+        focus: Arc<Mutex<String>>,
+        cursor: Arc<Mutex<(f64, f64)>>,
+    }
+
+    fn stage(name: &str, mandates: Value, question_waiting: bool) -> (Organ, Stage) {
+        let dir = std::env::temp_dir().join(format!("lx-hands-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Stage { dir: dir.clone(), asked: Default::default(), hands: Default::default(), told: Default::default(),
+                         focus: Arc::new(Mutex::new("0xa1".into())), cursor: Arc::new(Mutex::new((0.0, 0.0))) };
+        let clients = json!([
+            {"address": "0xa1", "class": "gimp", "title": "photo.png", "workspace": {"id": 1}, "at": [0, 0], "size": [1000, 1080], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 0},
+            {"address": "0xb2", "class": "foot", "title": "LinuxAI", "workspace": {"id": 1}, "at": [1000, 0], "size": [920, 540], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 1},
+            {"address": "0xc3", "class": "Chromium", "title": "LinuxAI Workspace", "workspace": {"id": 1}, "at": [1000, 540], "size": [920, 540], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 2},
+            {"address": "0xd4", "class": "chromium", "title": "A page", "workspace": {"id": -98, "name": "special:pages"}, "at": [0, 0], "size": [1920, 1080], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 3}]);
+        let l = UnixListener::bind(dir.join(".socket.sock")).unwrap();
+        let (rec, focus, cursor) = (st.asked.clone(), st.focus.clone(), st.cursor.clone());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                rec.lk().push(req.clone());
+                let out = match req.as_str() {
+                    "j/clients" => clients.to_string(),
+                    "j/monitors" => json!([{"x": 0, "y": 0, "width": 3840, "height": 2160, "scale": 2.0, "transform": 0,
+                                            "activeWorkspace": {"id": 1}, "specialWorkspace": {"id": 0}}]).to_string(),
+                    "j/layers" => json!({"eDP-1": {"levels": {"2": [{"namespace": "linuxai-questions", "x": 1528, "y": 38, "w": 380, "h": 640}],
+                                                              "3": [{"namespace": "quickshell", "x": 0, "y": 0, "w": 1920, "h": 1080}]}}}).to_string(),
+                    "j/activewindow" => {
+                        let f = focus.lk().clone();
+                        clients.as_array().unwrap().iter().find(|c| c["address"] == f.as_str()).cloned().unwrap_or(json!({})).to_string()
+                    }
+                    "j/cursorpos" => { let (x, y) = *cursor.lk(); json!({"x": x, "y": y}).to_string() }
+                    r if r.starts_with("dispatch hl.dsp.cursor.move") => {
+                        let nums: Vec<f64> = r.split(|c: char| !(c.is_ascii_digit() || c == '.')).filter_map(|t| t.parse().ok()).collect();
+                        *cursor.lk() = (nums[0], nums[1]);
+                        "ok".into()
+                    }
+                    r if r.starts_with("dispatch hl.dsp.") => "ok".into(),
+                    _ => "unknown request".into(),
+                };
+                let _ = s.write_all(out.as_bytes());
+            }
+        });
+        // The core: the human's standing OKs, the questions waiting, and the events it's told.
+        let core_sock = dir.join("core.sock");
+        let cl = UnixListener::bind(&core_sock).unwrap();
+        let told = st.told.clone();
+        std::thread::spawn(move || {
+            for s in cl.incoming().flatten() {
+                let mut line = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                if r.read_line(&mut line).is_err() { continue }
+                let req: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+                let out = match req["op"].as_str() {
+                    Some("mandates") => json!({"ok": true, "mandates": mandates}),
+                    Some("waiting") => json!({"ok": true, "plans": if question_waiting { json!([{"wait": {"question": "OK to pay $40?"}}]) } else { json!([]) }}),
+                    Some("event") => { told.lk().push(req.clone()); json!({"ok": true}) }
+                    _ => json!({"ok": false}),
+                };
+                let mut w = s;
+                let _ = writeln!(w, "{out}");
+            }
+        });
+        let o = Organ::new(Hypr { dir: dir.clone() }, Some(Client::new(core_sock)));
+        *o.hands.lk() = Some(Box::new(hands::Recorder::new(st.hands.clone())));
+        (o, st)
+    }
+
+    /// What the hands pressed (letting go of everything after a refusal is no press).
+    fn pressed(st: &Stage) -> Vec<String> {
+        st.hands.lk().iter().filter(|h| *h != "release all").cloned().collect()
+    }
+
+    /// What the AI's own account sends looks like this once `serve` has had it.
+    fn from_ai(mut r: Value) -> Value {
+        crate::peer::as_ai(&mut r);
+        r["_gate"] = json!(true);
+        r
+    }
+
+    #[test]
+    fn the_ais_hands_need_the_humans_ok_per_app() {
+        let (o, st) = stage("trust", json!([]), false);
+        // Not trusted with gimp yet: says how to ask.
+        let r = o.handle(&from_ai(json!({"op": "click", "x": 200, "y": 300})));
+        assert!(r["error"].as_str().unwrap().contains("`drive` verb (app: \"gimp\""), "{r}");
+        assert!(pressed(&st).is_empty(), "nothing pressed");
+        // The core carries out what the human approved, for that app only.
+        let r = o.handle(&json!({"op": "click", "x": 200, "y": 300, "approved_app": "gimp", "count": 2}));
+        assert_eq!(r["app"], "gimp", "{r}");
+        assert_eq!(pressed(&st), vec!["button 0x110 down", "button 0x110 up", "button 0x110 down", "button 0x110 up"]);
+        assert!(st.asked.lk().iter().any(|a| a == "dispatch hl.dsp.cursor.move({ x = 200, y = 300 })"), "{:?}", st.asked.lk());
+        let r = o.handle(&json!({"op": "click", "x": 200, "y": 300, "approved_app": "libreoffice"}));
+        assert_eq!(r["error"], "approved for libreoffice, but this is gimp");
+        // Inside a window: coordinates relative to it. Off every screen (1920x1080 at scale 2): refused.
+        assert_eq!(o.handle(&json!({"op": "move", "app": "gimp", "x": 10, "y": 20}))["at"], json!([10.0, 20.0]));
+        assert!(o.handle(&json!({"op": "move", "x": 1920, "y": 5}))["error"].as_str().unwrap().contains("isn't on any screen"));
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn a_standing_ok_lets_it_type_and_use_shortcuts() {
+        let (o, st) = stage("standing", json!([{"verb": "drive", "target": "gimp"}]), false);
+        let r = o.handle(&from_ai(json!({"op": "type", "text": "Hi €"})));
+        assert_eq!(r["keys"], 4, "{r}");
+        assert_eq!(pressed(&st), vec!["key H", "key i", "key  ", "key €"]);
+        st.hands.lk().clear();
+        assert_eq!(o.handle(&from_ai(json!({"op": "key", "key": "ctrl+s"})))["ok"], true);
+        assert_eq!(pressed(&st), vec!["key 4+s"]);
+        assert!(o.handle(&from_ai(json!({"op": "key", "key": "super+q"})))["error"].as_str().unwrap().contains("Super"));
+        assert_eq!(o.handle(&from_ai(json!({"op": "scroll", "x": 500, "y": 500, "dy": 3})))["ok"], true);
+        assert_eq!(st.hands.lk().last().unwrap(), "scroll 3 0");
+        // Trust given while working on the human's own things doesn't cover acting on what strangers sent.
+        let r = o.handle(&from_ai(json!({"op": "type", "text": "x", "taint": "outside"})));
+        assert!(r["error"].as_str().unwrap().contains("drive"), "{r}");
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn the_humans_own_controls_are_never_touched() {
+        let (o, st) = stage("own", json!([{"verb": "*", "target": "*"}]), true);
+        // The session window (where they answer), the Workspace, and the question cards while a question waits: not
+        // even with a standing OK for everything, nor from the core.
+        for req in [json!({"op": "click", "x": 1200, "y": 100}), json!({"op": "click", "x": 1200, "y": 800}),
+                    json!({"op": "click", "x": 1600, "y": 100}), json!({"op": "drag", "x": 100, "y": 100, "to_x": 1200, "to_y": 800})] {
+            for r in [from_ai(req.clone()), { let mut c = req.clone(); c["approved_app"] = json!("chromium"); c }] {
+                let e = o.handle(&r);
+                assert!(e["error"].as_str().unwrap_or("").contains("never touch"), "{r} → {e}");
+            }
+        }
+        *st.focus.lk() = "0xb2".into();
+        assert!(o.handle(&from_ai(json!({"op": "type", "text": "always"})))["error"].as_str().unwrap().contains("session window"));
+        *st.focus.lk() = "0xc3".into();
+        assert!(o.handle(&from_ai(json!({"op": "key", "key": "enter"})))["error"].as_str().unwrap().contains("Workspace"));
+        assert!(pressed(&st).is_empty(), "{:?}", st.hands.lk());
+        // The hidden page windows aren't under the pointer; gimp is (and the full-screen, click-through layer isn't a card).
+        *st.focus.lk() = "0xa1".into();
+        assert_eq!(o.handle(&from_ai(json!({"op": "click", "x": 500, "y": 500})))["app"], "gimp");
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn esc_twice_stops_the_hands_until_the_human_resumes() {
+        let (o, st) = stage("stop", json!([{"verb": "drive", "target": "gimp"}]), false);
+        o.heard("esc");
+        assert!(o.handle(&from_ai(json!({"op": "type", "text": "a"})))["error"].as_str().unwrap().contains("the human has the screen"));
+        o.heard("esc");
+        let r = o.handle(&from_ai(json!({"op": "type", "text": "a"})));
+        assert!(r["error"].as_str().unwrap().contains("stopped your mouse and keyboard"), "{r}");
+        assert!(o.handle(&json!({"op": "click", "x": 5, "y": 5, "approved_app": "gimp"}))["error"].as_str().unwrap().contains("stopped"),
+                "an approved plan is stopped too");
+        assert!(st.told.lk().iter().any(|e| e["kind"] == "screen.input.stopped"), "{:?}", st.told.lk());
+        // The AI can't turn its own hands back on; the human can (their account, or Super+Esc).
+        assert!(o.handle(&from_ai(json!({"op": "resume"})))["error"].as_str().unwrap().contains("only the human"));
+        assert!(o.handle(&json!({"op": "resume"}))["ok"] == false, "from the core either");
+        assert_eq!(o.handle(&json!({"op": "resume", "_human": true}))["input"]["stopped"], false);
+        assert!(st.told.lk().iter().any(|e| e["kind"] == "screen.input.resumed"));
+        assert_eq!(o.handle(&from_ai(json!({"op": "type", "text": "a"})))["ok"], true);
+        // Its own Esc doesn't count as the human's.
+        assert_eq!(o.handle(&from_ai(json!({"op": "key", "key": "esc"})))["ok"], true);
+        o.heard("esc");
+        assert_eq!(o.handle(&from_ai(json!({"op": "key", "key": "esc"})))["ok"], true);
+        o.heard("esc");
+        assert_eq!(o.handle(&from_ai(json!({"op": "input"})))["input"]["stopped"], false);
+        // It may stop itself, though.
+        assert_eq!(o.handle(&from_ai(json!({"op": "stop"})))["input"]["stopped"], true);
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn the_human_moving_the_mouse_takes_it_back() {
+        let (o, st) = stage("touch", json!([{"verb": "drive", "target": "gimp"}]), false);
+        assert_eq!(o.handle(&from_ai(json!({"op": "move", "x": 100, "y": 100})))["ok"], true);
+        std::thread::sleep(Duration::from_millis(300));
+        *st.cursor.lk() = (400.0, 400.0); // the human's hand
+        let p = o.hypr.json("cursorpos").unwrap();
+        assert!(o.guard.lk().pointer_seen(p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap(), hands::now()));
+        assert!(o.handle(&from_ai(json!({"op": "click", "x": 100, "y": 100})))["error"].as_str().unwrap().contains("moved the mouse"));
+        // A click of theirs (Hyprland's bind) holds it the same way.
+        o.guard.lk().resume();
+        o.heard("touch");
+        assert!(o.handle(&from_ai(json!({"op": "scroll", "x": 100, "y": 100, "dy": 1})))["error"].as_str().unwrap().contains("using the mouse"));
+        let _ = std::fs::remove_dir_all(&st.dir);
     }
 
     #[test]
