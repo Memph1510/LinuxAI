@@ -167,6 +167,11 @@ records and provenance, the core and mail never run as root (systemd does what n
 only), the journal never hands one step another's result, the AI's account emits no events, the human's agreements
 aren't overwritten, and a failed email is reported. Every review item is now fixed.
 
+**Files as data (draft, Dec 2026):** `linuxai/files.py` and the `files` tool (docs/FILES.md). read_file reads Word,
+Excel, PowerPoint, OpenDocument and PDF files as text; files the AI writes carry labels on the file itself
+(`user.linuxai.*` extended attributes) and a `file.changed` event; `files` labels, finds, exports Markdown to Word
+and CSV to Excel, and lists recent changes across files, windows, pages and plans. Standard library only.
+
 **A second independent review (2026-11-30, on Drive under `60_Review`)** found eleven more, mostly where one step
 succeeds and the next fails: partial rate confirmations filed as matches, the human's terms lost once a document
 changed an agreement's status, mail counted as in when the core had none of it, actions run without a journal entry,
