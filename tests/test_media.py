@@ -167,7 +167,7 @@ def test_a_photo_gets_one_look_on_the_file(tmp_path):
     assert files.find("dusk", [tmp_path])[0]["path"] == str(p), "found by what the look saw"
 
 
-def test_the_watcher_waits_for_a_key_and_settled_files(tmp_path, stt, monkeypatch):
+def test_the_watcher_waits_for_the_humans_yes_a_key_and_settled_files(tmp_path, stt, monkeypatch):
     if not _xattrs(tmp_path):
         pytest.skip("this file system doesn't keep labels")
     pics = tmp_path / "Pictures"
@@ -183,11 +183,15 @@ def test_the_watcher_waits_for_a_key_and_settled_files(tmp_path, stt, monkeypatc
     for f in pics.iterdir():
         os.utime(f, (old, old))
     _video(pics / "still-copying.mp4")  # just written: left for the next pass
-    assert media.watch_once(core=None, client=None) == 1, "no key: only the video's transcript, made here"
+    monkeypatch.delenv("LINUXAI_LOOK", raising=False)
+    client = FakeClient()
+    assert media.watch_once(core=None, client=client) == 1, "until the human turns looks on: only the transcript"
+    assert not client.calls, "nothing goes to a model by default, key or not"
     assert "by transcript only" in files.labels(v)["looked"] and media.read_transcript(v)
     assert not files.labels(pics / "seal.jpg")
-    client = FakeClient()
-    assert media.watch_once(core=None, client=client) == 2, "with a key: the photo, and the video's look"
+    monkeypatch.setenv("LINUXAI_LOOK", "on")
+    assert media.watch_once(core=None, client=None) == 0, "turned on but no key: nothing new"
+    assert media.watch_once(core=None, client=client) == 2, "turned on, with a key: the photo, and the video's look"
     assert len(client.calls) == 2
     assert json.loads((tmp_path / "state" / "linuxai" / "looks.json").read_text())["looks"] == 2
     assert media.watch_once(core=None, client=client, daily=2) == 0

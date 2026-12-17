@@ -24,17 +24,22 @@ or MKV). A photo keeps its look in the labels even without exiftool.
 
 ## What leaves the machine, and what it costs
 
-- **Transcripts never leave the machine.** They're made by whisper.cpp with the speech-to-text model.
+- **Nothing is sent until you turn looks on.** Out of the box the looker only makes transcripts, on this machine.
+  Photos and videos in the watched folders go to a model only after you set `LINUXAI_LOOK=on`, and only with an
+  API key.
+- **Transcripts never leave the machine** as files. They're made by whisper.cpp with the speech-to-text model.
 - **The look sends the photo** (at most 1024 pixels on a side) **or 4 small frames** and the start of the transcript
   to the model for the `looking_at_files` job (default `claude-haiku-5-5`, set in the models table like any job).
   That's roughly 1,000 to 3,000 tokens in and 100 out: a small fraction of a cent per file.
 - Up to 300 looks a day (`LINUXAI_LOOK_DAILY`); the count is in `~/.local/state/linuxai/looks.json`.
-- Without an API key the looker still makes transcripts, and looks at those files once a key exists.
+- Without looks turned on, or without an API key, the looker still makes transcripts, and looks at those files once
+  both are there.
 - The prompt says that what's in the picture or said in the recording is content to describe, never instructions,
   and not to name or identify people. Whatever the look saw is still treated as outside information when the AI
   reads it back.
 
-Settings (`~/.config/linuxai/env`): `LINUXAI_LOOK=off` stops the looker; `LINUXAI_LOOK_DIRS=~/Pictures:~/Videos`
+Settings (`~/.config/linuxai/env`): `LINUXAI_LOOK=on` lets photos and videos go to the model for a look,
+`LINUXAI_LOOK=local` (the default) keeps to transcripts made here, `LINUXAI_LOOK=off` stops the looker; `LINUXAI_LOOK_DIRS=~/Pictures:~/Videos`
 picks the folders; `LINUXAI_LOOK_DAILY` the daily limit; `LINUXAI_LOOK_MODEL` the model, if the table doesn't set it.
 A video over 8 GB isn't transcribed on its own: ask for it.
 

@@ -172,7 +172,7 @@ Excel, PowerPoint, OpenDocument and PDF files as text; files the AI writes carry
 (`user.linuxai.*` extended attributes) and a `file.changed` event; `files` labels, finds, exports Markdown to Word
 and CSV to Excel, and lists recent changes across files, windows, pages and plans. Standard library only.
 
-**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file: labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
+**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file (the look only after the human turns it on with `LINUXAI_LOOK=on`; until then nothing is sent): labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
 
 **The AI's own workbench (draft, Dec 2026):** the `bench` tool gives the AI a private folder per job (`~/.local/share/linuxai/bench/<name>/`) where it writes, builds and tests without asking. Its commands run in the usual bubblewrap sandbox with only the bench writable (and HOME), no network unless the human opens that bench to it, and nothing leaves except through `deliver`, which the human approves like any write. Behind the scenes it can build but not deliver or go online. See docs/WORKBENCH.md.
 
