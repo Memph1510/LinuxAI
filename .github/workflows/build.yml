@@ -54,3 +54,34 @@ jobs:
           path: out/*.iso
           retention-days: 14
           compression-level: 0
+
+  # Boots the image just built in a VM (QEMU with KVM, real Hyprland) and runs the end-to-end checks
+  # (image/test-boot.py), so no one has to download the image to test it. Its serial log and screenshots are kept.
+  boot:
+    needs: iso
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Let QEMU use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+      - uses: actions/download-artifact@v4
+        with:
+          name: linuxai-iso
+          path: out
+      - name: Boot the image and run the checks
+        run: SERIAL_LOG=boot-serial.log python3 -u image/test-boot.py out/*.iso --shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linuxai-boot
+          path: |
+            boot-serial.log
+            shots/
+          retention-days: 14
