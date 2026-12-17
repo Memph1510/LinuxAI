@@ -509,6 +509,26 @@ impl Organs for LinuxHost {
                 }
                 Ok(r)
             }
+            // The AI's hands in an app the human approved (or trusts it with): the core carries it out, naming the
+            // app, and the screen organ checks it's still that app under the pointer or in focus.
+            "drive" => {
+                let op = s(args, "op");
+                if !crate::compositor::INPUT_OPS.contains(&op.as_str()) {
+                    return Err(format!("drive op: one of {}", crate::compositor::INPUT_OPS.join(", ")));
+                }
+                let mut req = args.clone();
+                req["approved_app"] = json!(s(args, "app"));
+                if let Some(m) = req.as_object_mut() {
+                    m.remove("op");
+                    m.remove("app");
+                }
+                let c = crate::client::Client::new(crate::compositor::default_socket());
+                let r = c.request(&op, req).map_err(|e| format!("the screen isn't reachable: {e}"))?;
+                if r["ok"] == false {
+                    return Err(r["error"].as_str().unwrap_or("the screen refused").to_string());
+                }
+                Ok(r)
+            }
             other => Err(format!("the host has no verb '{other}'")),
         }
     }

@@ -106,6 +106,8 @@ ShellRoot {
     // These windows are never shown, hidden or resized (the first such change after start didn't reach the screen):
     // they stay mapped at a fixed size, transparent, and only what's drawn inside them changes.
     PanelWindow {
+        // The screen organ never lets the AI's hands click here while a question waits (compositor.rs).
+        WlrLayershell.namespace: "linuxai-questions"
         anchors { top: true; right: true }
         margins { top: 38; right: 12 }
         exclusionMode: ExclusionMode.Ignore
