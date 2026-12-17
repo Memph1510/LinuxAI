@@ -45,10 +45,12 @@ def main():
     if os.path.exists(out):
         os.remove(out)
     env = dict(os.environ, XDG_RUNTIME_DIR=run, WAYLAND_DISPLAY=display)
-    env["HOME"] = "/home/linuxai"
+    # The terminal runs as the human: it starts in the human's home with a plain PATH (root's folder is closed to it,
+    # and there its shell couldn't start).
+    env.update(HOME="/home/linuxai", PATH="/usr/local/bin:/usr/bin:/bin")
     log = open("/tmp/hands-foot.log", "w")  # noqa: SIM115 (kept open for the terminal's lifetime)
-    term = subprocess.Popen(["runuser", "-u", "linuxai", "--", "foot", "--title", "handtest", "sh", "-c", f"cat > {out}"],
-                            env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    term = subprocess.Popen(["runuser", "-u", "linuxai", "--", "foot", "--title", "handtest", "/bin/sh", "-c", f"cat > {out}"],
+                            env=env, cwd="/home/linuxai", stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     win, seen = None, []
     for _ in range(60):
         seen = ask({"op": "windows"}).get("windows", [])
