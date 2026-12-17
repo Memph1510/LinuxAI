@@ -112,6 +112,9 @@ impl Workspace {
                                      tab: tab.clone(), session, url: url.to_string(), watched: Mutex::new(None),
                                      inner: Mutex::new(HashSet::new()) });
         w.clone().listen(rx);
+        // The network guard gets its own listener: the main one can wait on the page (showing a frame of a watched
+        // tab), and a paused request must never wait behind that, or the page's own navigation would hang.
+        w.clone().guard(b.listen());
         // Off the network, the page and anything inside it (after the page itself has loaded, with the listener
         // running to let local loads through).
         b.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]}), Some(&w.session))?;
@@ -123,6 +126,50 @@ impl Workspace {
     }
 
     fn listen(self: Arc<Self>, rx: mpsc::Receiver<Value>) {
+        std::thread::spawn(move || {
+            for ev in rx {
+                let sid = ev["sessionId"].as_str().unwrap_or("");
+                match ev["method"].as_str().unwrap_or("") {
+                    "Runtime.bindingCalled" if sid == self.session && ev["params"]["name"] == "linuxai" => {
+                        // Only the Workspace page itself: if the tab ever showed anything else, it gets nothing.
+                        if self.cdp.url_of(&self.tab).as_deref() != Some(self.url.as_str()) {
+                            continue;
+                        }
+                        let from = ev["params"]["executionContextId"].as_i64();
+                        let me = self.clone();
+                        let payload = ev["params"]["payload"].as_str().unwrap_or("").to_string();
+                        std::thread::spawn(move || {
+                            // And only its own top-level script: an artifact's frame inside it can't speak for the human.
+                            let Some(ctx) = from else { return };
+                            let asked = me.cdp.call("Runtime.evaluate", json!({"expression": TOP_CHECK, "contextId": ctx,
+                                                                                "returnByValue": true}), Some(&me.session));
+                            if !asked.is_ok_and(|r| says_top(&r)) {
+                                return;
+                            }
+                            let req: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+                            let out = me.handle(&req);
+                            me.call_page("linuxaiReply", &[req["id"].clone(), out]);
+                        });
+                    }
+                    "Page.screencastFrame" => {
+                        let watched = self.watched.lk().clone();
+                        if let Some((tab, s)) = watched.filter(|(_, s)| s == sid) {
+                            let p = &ev["params"];
+                            let _ = self.cdp.call("Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}), Some(&s));
+                            let m = &p["metadata"];
+                            self.call_page("linuxaiFrame", &[json!(tab), p["data"].clone(),
+                                json!({"width": m["deviceWidth"], "height": m["deviceHeight"], "scroll": [m["scrollOffsetX"], m["scrollOffsetY"]]})]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Keep the Workspace's tab, and any frame or worker inside it that runs on its own, off the network. Never
+    /// waits on the browser itself (each answer goes from its own thread).
+    fn guard(self: Arc<Self>, rx: mpsc::Receiver<Value>) {
         std::thread::spawn(move || {
             for ev in rx {
                 let sid = ev["sessionId"].as_str().unwrap_or("");
@@ -160,37 +207,6 @@ impl Workspace {
                                 cdp.call("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}), Some(&s))
                             };
                         });
-                    }
-                    "Runtime.bindingCalled" if sid == self.session && ev["params"]["name"] == "linuxai" => {
-                        // Only the Workspace page itself: if the tab ever showed anything else, it gets nothing.
-                        if self.cdp.url_of(&self.tab).as_deref() != Some(self.url.as_str()) {
-                            continue;
-                        }
-                        let from = ev["params"]["executionContextId"].as_i64();
-                        let me = self.clone();
-                        let payload = ev["params"]["payload"].as_str().unwrap_or("").to_string();
-                        std::thread::spawn(move || {
-                            // And only its own top-level script: an artifact's frame inside it can't speak for the human.
-                            let Some(ctx) = from else { return };
-                            let asked = me.cdp.call("Runtime.evaluate", json!({"expression": TOP_CHECK, "contextId": ctx,
-                                                                                "returnByValue": true}), Some(&me.session));
-                            if !asked.is_ok_and(|r| says_top(&r)) {
-                                return;
-                            }
-                            let req: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
-                            let out = me.handle(&req);
-                            me.call_page("linuxaiReply", &[req["id"].clone(), out]);
-                        });
-                    }
-                    "Page.screencastFrame" => {
-                        let watched = self.watched.lk().clone();
-                        if let Some((tab, s)) = watched.filter(|(_, s)| s == sid) {
-                            let p = &ev["params"];
-                            let _ = self.cdp.call("Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}), Some(&s));
-                            let m = &p["metadata"];
-                            self.call_page("linuxaiFrame", &[json!(tab), p["data"].clone(),
-                                json!({"width": m["deviceWidth"], "height": m["deviceHeight"], "scroll": [m["scrollOffsetX"], m["scrollOffsetY"]]})]);
-                        }
                     }
                     _ => {}
                 }
