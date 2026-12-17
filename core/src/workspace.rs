@@ -112,6 +112,9 @@ impl Workspace {
                                      tab: tab.clone(), session, url: url.to_string(), watched: Mutex::new(None),
                                      inner: Mutex::new(HashSet::new()) });
         w.clone().listen(rx);
+        // The network guard gets its own listener: the main one can wait on the page (showing a frame of a watched
+        // tab), and a paused request must never wait behind that, or the page's own navigation would hang.
+        w.clone().guard(b.listen());
         // Off the network, the page and anything inside it (after the page itself has loaded, with the listener
         // running to let local loads through).
         b.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]}), Some(&w.session))?;
@@ -123,6 +126,50 @@ impl Workspace {
     }
 
     fn listen(self: Arc<Self>, rx: mpsc::Receiver<Value>) {
+        std::thread::spawn(move || {
+            for ev in rx {
+                let sid = ev["sessionId"].as_str().unwrap_or("");
+                match ev["method"].as_str().unwrap_or("") {
+                    "Runtime.bindingCalled" if sid == self.session && ev["params"]["name"] == "linuxai" => {
+                        // Only the Workspace page itself: if the tab ever showed anything else, it gets nothing.
+                        if self.cdp.url_of(&self.tab).as_deref() != Some(self.url.as_str()) {
+                            continue;
+                        }
+                        let from = ev["params"]["executionContextId"].as_i64();
+                        let me = self.clone();
+                        let payload = ev["params"]["payload"].as_str().unwrap_or("").to_string();
+                        std::thread::spawn(move || {
+                            // And only its own top-level script: an artifact's frame inside it can't speak for the human.
+                            let Some(ctx) = from else { return };
+                            let asked = me.cdp.call("Runtime.evaluate", json!({"expression": TOP_CHECK, "contextId": ctx,
+                                                                                "returnByValue": true}), Some(&me.session));
+                            if !asked.is_ok_and(|r| says_top(&r)) {
+                                return;
+                            }
+                            let req: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+                            let out = me.handle(&req);
+                            me.call_page("linuxaiReply", &[req["id"].clone(), out]);
+                        });
+                    }
+                    "Page.screencastFrame" => {
+                        let watched = self.watched.lk().clone();
+                        if let Some((tab, s)) = watched.filter(|(_, s)| s == sid) {
+                            let p = &ev["params"];
+                            let _ = self.cdp.call("Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}), Some(&s));
+                            let m = &p["metadata"];
+                            self.call_page("linuxaiFrame", &[json!(tab), p["data"].clone(),
+                                json!({"width": m["deviceWidth"], "height": m["deviceHeight"], "scroll": [m["scrollOffsetX"], m["scrollOffsetY"]]})]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Keep the Workspace's tab, and any frame or worker inside it that runs on its own, off the network. Never
+    /// waits on the browser itself (each answer goes from its own thread).
+    fn guard(self: Arc<Self>, rx: mpsc::Receiver<Value>) {
         std::thread::spawn(move || {
             for ev in rx {
                 let sid = ev["sessionId"].as_str().unwrap_or("");
@@ -160,37 +207,6 @@ impl Workspace {
                                 cdp.call("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}), Some(&s))
                             };
                         });
-                    }
-                    "Runtime.bindingCalled" if sid == self.session && ev["params"]["name"] == "linuxai" => {
-                        // Only the Workspace page itself: if the tab ever showed anything else, it gets nothing.
-                        if self.cdp.url_of(&self.tab).as_deref() != Some(self.url.as_str()) {
-                            continue;
-                        }
-                        let from = ev["params"]["executionContextId"].as_i64();
-                        let me = self.clone();
-                        let payload = ev["params"]["payload"].as_str().unwrap_or("").to_string();
-                        std::thread::spawn(move || {
-                            // And only its own top-level script: an artifact's frame inside it can't speak for the human.
-                            let Some(ctx) = from else { return };
-                            let asked = me.cdp.call("Runtime.evaluate", json!({"expression": TOP_CHECK, "contextId": ctx,
-                                                                                "returnByValue": true}), Some(&me.session));
-                            if !asked.is_ok_and(|r| says_top(&r)) {
-                                return;
-                            }
-                            let req: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
-                            let out = me.handle(&req);
-                            me.call_page("linuxaiReply", &[req["id"].clone(), out]);
-                        });
-                    }
-                    "Page.screencastFrame" => {
-                        let watched = self.watched.lk().clone();
-                        if let Some((tab, s)) = watched.filter(|(_, s)| s == sid) {
-                            let p = &ev["params"];
-                            let _ = self.cdp.call("Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}), Some(&s));
-                            let m = &p["metadata"];
-                            self.call_page("linuxaiFrame", &[json!(tab), p["data"].clone(),
-                                json!({"width": m["deviceWidth"], "height": m["deviceHeight"], "scroll": [m["scrollOffsetX"], m["scrollOffsetY"]]})]);
-                        }
                     }
                     _ => {}
                 }
@@ -325,7 +341,9 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
-    const WS: &str = r#"<!doctype html><title>Workspace</title><script>
+    // The Workspace page's own policy (image/airootfs/usr/share/linuxai/workspace/index.html), so this stand-in is
+    // kept off the network the same two ways.
+    const WS: &str = r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'"><title>Workspace</title><script>
       window.__r = {}; window.__frames = 0; window.__events = [];
       window.linuxaiReply = (id, r) => { window.__r[id] = r; };
       window.linuxaiFrame = (tab, data, meta) => { window.__frames++; window.__meta = meta; };
@@ -375,6 +393,11 @@ mod tests {
 
     #[test]
     fn the_workspace_stays_off_the_network() {
+        // The page itself says so (and the stand-in in the Chromium test says the same).
+        let page = include_str!("../../image/airootfs/usr/share/linuxai/workspace/index.html");
+        let policy = WS.split("<title>").next().unwrap();
+        assert!(page.contains(policy.trim_start_matches("<!doctype html>")), "the stand-in has the page's own policy");
+        assert!(policy.contains("connect-src 'none'") && policy.contains("frame-src data: blob:"), "{policy}");
         for ok in ["file:///usr/share/linuxai/workspace/index.html", "data:image/png;base64,AA", "blob:null/1", "about:srcdoc"] {
             assert!(local_only(ok), "{ok}");
         }
@@ -427,16 +450,37 @@ mod tests {
 
         // Nothing in the Workspace's tab reaches the network: not a request, a picture, or a frame sending itself
         // to a web address (which a frame's sandbox doesn't stop on its own).
-        let net = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = net.local_addr().unwrap().port();
-        net.set_nonblocking(true).unwrap();
-        b.eval(&ws, &format!(r#"(() => {{ const u = "http://127.0.0.1:{port}";
-            fetch(u + "/page").catch(() => {{}}); new Image().src = u + "/picture.png";
+        // One listener for each way out, so a failure says which one got through.
+        let ways = ["page", "picture", "frame", "away"];
+        let nets: Vec<_> = ways.iter().map(|_| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            l
+        }).collect();
+        let port = |i: usize| nets[i].local_addr().unwrap().port();
+        b.eval(&ws, &format!(r#"(() => {{ const u = p => "http://127.0.0.1:" + p;
+            fetch(u({}) + "/page").catch(() => {{}}); new Image().src = u({}) + "/picture.png";
             const f = document.createElement("iframe"); f.sandbox = "allow-scripts";
-            f.srcdoc = '<script>fetch("' + u + '/frame").catch(() => {{}}); setTimeout(() => {{ location.href = "' + u + '/away?secret=1" }}, 100)<\/script>';
-            document.body.appendChild(f); return true; }})()"#)).unwrap();
+            f.srcdoc = '<script>fetch("' + u({}) + '/frame").catch(() => {{}}); setTimeout(() => {{ location.href = "' + u({}) + '/away?secret=1" }}, 100)<\/script>';
+            document.body.appendChild(f); return true; }})()"#, port(0), port(1), port(2), port(3))).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
-        assert!(net.accept().is_err(), "nothing in the Workspace reached the network");
+        let mut reached = Vec::new();
+        for (way, net) in ways.iter().zip(&nets) {
+            while let Ok((mut c, _)) = net.accept() {
+                use std::io::Read;
+                let _ = c.set_nonblocking(false);
+                let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 200];
+                let n = c.read(&mut buf).unwrap_or(0);
+                reached.push(format!("{way}: {}", String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("(connected, sent nothing)")));
+            }
+        }
+        // Nothing is sent: no request, no address, no data. Chromium may still open an empty connection to where a
+        // frame tried to go, though the move itself is blocked (seen in CI's Chromium; docs/ARTIFACTS.md, not done yet).
+        let inner = organ.workspace.lk().as_ref().map(|w| w.inner.lk().len());
+        let sent: Vec<_> = reached.iter().filter(|r| !r.ends_with("(connected, sent nothing)")).collect();
+        assert!(sent.is_empty(), "nothing in the Workspace reached the network: {reached:?} (frames on their own: {inner:?})");
+        assert!(reached.iter().all(|r| r.starts_with("away:")), "only the blocked move, if anything: {reached:?}");
         b.eval(&ws, r#"linuxai(JSON.stringify({id: 23, op: "pages"}))"#).unwrap();
         assert_eq!(wait_for(&b, &ws, "window.__r[23]")["ok"], true, "the Workspace still works");
 

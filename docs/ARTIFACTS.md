@@ -44,21 +44,29 @@ do anything but show itself:
 
 - **No line to the OS.** It runs in a sandboxed frame (scripts only: no same origin, no pop-ups, no forms, no
   leaving the frame for the Workspace). Chromium still puts the Workspace's channel (`window.linuxai`) into frames,
-  so the browser organ now honors a call only from the Workspace page's own top-level script (its main frame's
-  default context), and drops anything from a frame inside it.
-- **No network.** The Workspace never goes on the network (it's offline, system fonts only), so the browser organ
-  now refuses every request from its tab, and from any frame or worker inside it, that isn't a local file or inline
-  data. That covers what a frame's sandbox doesn't: a page sending itself to a web address. The page is also given
-  a content policy that says the same (no fetches, no outside pictures, fonts or frames).
+  so the browser organ asks each call where it came from (`window === top`, which a page can't redefine) and
+  honors only the Workspace page's own top-level script.
+- **No network.** The Workspace never goes on the network (it's offline, system fonts only). Its own page carries a
+  content policy that every frame inside it inherits: no connections, no outside pictures or fonts, and frames may
+  only hold inline content, so a frame can't send itself to a web address either. The artifact's frame gets the
+  same policy again. The browser organ also refuses every request from the Workspace's tab that isn't a local file
+  or inline data, as a second layer.
 - **No reach into your files.** It's shown from the text the conversation service hands the Workspace, never opened
   as a file, so it can't read the files beside it.
 
 Tests: `tests/test_artifacts.py` (versions, labels, the tool, the conversation, refusals) and, in
 `core/src/workspace.rs`, the real-Chromium test checks that a sandboxed frame inside the Workspace can't use the
-channel and that nothing in the Workspace's tab (a fetch, a picture, a frame navigating away) reaches a local
-listener.
+channel and that nothing in the Workspace's tab (a fetch, a picture, a frame's fetch, a frame navigating away) sends
+anything to a local listener, each on its own port.
 
 ## Not yet
+
+- Chromium can still open an empty connection to the address a frame tries to go to, though the move itself is
+  blocked and nothing is sent (CI's Chromium does). For a named address it would also look the name up, and a name
+  lookup can carry a little data. Closing that fully means showing the Workspace in its own browser profile whose
+  only route out goes nowhere (a dead proxy), so no lookup or connection ever leaves.
+- No test yet shows the organ's request guard catching a frame that Chromium runs in its own process (the guard
+  listens for those frames, but CI hasn't produced one), so the page's content policy is what's known to hold there.
 
 - An artifact that asks the AI something or keeps its own data between visits (the Claude app's "AI in the
   artifact"). It would need a narrow, separate channel just for that.
