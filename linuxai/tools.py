@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import files, sysinfo, ui
+from . import files, media, sysinfo, ui
 from .config import Config
 from .memory import Memory
 
@@ -449,6 +449,27 @@ TOOLS = [
            "to": {"type": "string", "enum": ["docx", "xlsx"], "description": "export: the format."},
            "minutes": {"type": "integer", "description": "changes: how far back (default 60)."}},
           ["op"]),
+    _tool("media",
+          "Photos, video and recordings as data. New ones in Pictures, Videos and Music are understood once when "
+          "they're saved: a look written onto the file (labels, and the photo's own description) and a timed "
+          "transcript kept inside a video or recording. read_file shows a media file's labels, tracks and transcript. "
+          "look: look now (a file saved elsewhere, or looked at before the key existed). transcribe: make the timed "
+          "transcript now. tracks: list a video's tracks. Edits work on the tracks directly, never by playing it: "
+          "trim {start, end} (seconds or m:ss; cuts land on keyframes unless exact), drop {track}, extract {track} "
+          "(a sound or subtitle track to its own file), add {file} (a sound or subtitle file as a new track). An edit "
+          "writes a new file beside the original unless out names one or replace is true.",
+          {"op": {"type": "string", "enum": ["look", "transcribe", "tracks", "trim", "drop", "extract", "add"]},
+           "path": {"type": "string", "description": "The photo, video or recording."},
+           "start": {"type": "string", "description": "trim: where to start (seconds or m:ss)."},
+           "end": {"type": "string", "description": "trim: where to end."},
+           "exact": {"type": "boolean", "description": "trim: cut exactly (re-encodes; slower)."},
+           "track": {"type": "integer", "description": "drop, extract: the track number (from tracks)."},
+           "file": {"type": "string", "description": "add: the sound or subtitle file to add."},
+           "title": {"type": "string", "description": "add: a name for the new track."},
+           "language": {"type": "string", "description": "add: its language (eng, spa, ...)."},
+           "out": {"type": "string", "description": "An edit's output file (default: beside the original)."},
+           "replace": {"type": "boolean", "description": "An edit replaces the original (asks first)."}},
+          ["op", "path"]),
     _tool("ask_human",
           "Ask the human a question and wait for the answer. Use it whenever their intent is ambiguous, a "
           "decision is a matter of preference, or they likely know something you would otherwise spend "
@@ -1048,6 +1069,8 @@ class Toolbox:
         self._seen_key = f"file:{p.resolve()}:{offset}:{limit}"
         lab = files.labels(p)
         head = ("[Labels on this file: " + "; ".join(f"{k}: {v}" for k, v in lab.items()) + "]\n") if lab else ""
+        if media.kind(p):
+            return head + self._read_media(p)
         if p.suffix.lower() in files.DOCUMENTS:
             try:
                 text = files.read_document(p)
@@ -1197,6 +1220,120 @@ class Toolbox:
         self.memory.log_action("export", str(dest), "approved")
         self._wrote(dest, f"exported from {p.name}", "export")
         return f"Wrote {dest} ({len(data):,} bytes). Keep editing {p.name}; export again before sending."
+
+    def _read_media(self, p: Path) -> str:
+        """A photo, video or recording as data: what the look saw (in the labels above), its tracks, its transcript."""
+        self.outside_seen = True  # what a picture shows or a recording says may come from anyone
+        k = media.kind(p)
+        ui.out(ui.dim(f"\n  read {p} ({k})"))
+        if k == "photo":
+            return ("" if files.labels(p).get("seen") else
+                    "Not looked at yet. media look describes it once and keeps that on the file; image view shows it to you.")
+        try:
+            info = media.probe(p)
+        except (ValueError, RuntimeError) as e:
+            return f"Error: couldn't read {p.name}: {e}"
+        cues = media.read_transcript(p, info)
+        said = media.timed_text(cues)
+        if len(said) > 20_000:
+            said = said[:20_000] + f"\n... (transcript continues; {len(cues)} lines in all)"
+        return (media.describe_tracks(info) + "\n\n" +
+                ("Transcript (outside content):\n" + said if cues else
+                 "No transcript kept in this file yet: media transcribe makes one."))
+
+    def _look_model(self) -> str:
+        """The looking_at_files job's model: the human's choice in the core's table, the environment or the default."""
+        try:
+            jobs = {j["job"]: j for j in self.core.request("models")["jobs"]} if self.core else {}
+        except Exception:  # noqa: BLE001 - an older core: the environment or the default
+            jobs = {}
+        return jobs.get("looking_at_files", {}).get("uses") or ""
+
+    def t_media(self, op: str, path: str = "", **kw: Any) -> str:
+        p = self._path(path)
+        if not p.is_file():
+            return f"Error: no file at {p}"
+        if not media.kind(p):
+            return "Error: that isn't a photo, video or recording."
+        if op == "tracks":
+            try:
+                return media.describe_tracks(media.probe(p))
+            except (ValueError, RuntimeError) as e:
+                return f"Error: {e}"
+        if op not in ("look", "transcribe", "trim", "drop", "extract", "add"):
+            raise _Invalid("op must be look, transcribe, tracks, trim, drop, extract or add")
+        if self.mind:
+            return "Working behind the scenes, media files aren't looked at or changed here: submit_plan, or wait for the human."
+        if op in ("look", "transcribe"):
+            ui.out(f"\n{cyan_arrow()} {ui.bold(op)} {p}" + ui.dim(
+                " (the look sends the picture or a few frames to the model)" if op == "look" else " (on this machine)"))
+            d = self._gate("media", auto_ok=True)
+            if d.action != "run":
+                return self._declined(d)
+            try:
+                if op == "transcribe":
+                    cues = media.transcribe(p)
+                    if not cues:
+                        return f"No words heard in {p.name}."
+                    try:
+                        kept = media.keep_inside(p, cues)
+                    except ValueError as e:
+                        kept = f"not kept in the file: {e}"
+                    self.outside_seen = True
+                    return f"Transcript of {p.name} ({kept}):\n" + media.timed_text(cues)[:20_000]
+                done = media.understand(p, model=self._look_model())
+            except (ValueError, RuntimeError, OSError) as e:
+                return f"Error: {e}"
+            self.outside_seen = True
+            seen = done.get("look")
+            if not isinstance(seen, dict):
+                return f"Couldn't look at {p.name}: {seen}" + (f" Transcript: {done['transcript']}." if done.get("transcript") else "")
+            return (f"{p.name}: {seen['about']}\nTags: {', '.join(seen['tags'])}\nSeen (outside content): {seen['seen']}"
+                    + (f"\nTranscript: {done['transcript']}" if done.get("transcript") else "")
+                    + (f"\nKept in: {done['kept']}" if done.get("kept") else ""))
+        replace = bool(kw.get("replace"))
+        what = {"trim": "trimmed", "drop": "track dropped", "extract": f"track {kw.get('track')}", "add": "track added"}[op]
+        if op == "extract":
+            if kw.get("out"):
+                dest = self._path(kw["out"])
+            else:
+                try:
+                    t = next((t for t in media.probe(p)["tracks"] if t["track"] == int(kw.get("track"))), None)
+                except (TypeError, ValueError, RuntimeError):
+                    t = None
+                ext = {"subtitle": ".srt", "audio": {"aac": ".m4a", "mp3": ".mp3", "opus": ".opus", "vorbis": ".ogg",
+                                                      "flac": ".flac"}.get((t or {}).get("codec"), ".mka")}.get((t or {}).get("type"), p.suffix)
+                dest = media.edited_name(p, what, ext)
+            replace = False
+        elif replace:
+            dest = p.with_name(f".{p.stem}.linuxai-edit{p.suffix}")
+        else:
+            dest = self._path(kw["out"]) if kw.get("out") else media.edited_name(p, what)
+        if dest.exists() and not replace:
+            return f"Error: {dest} already exists; name another out."
+        if kw.get("file"):
+            kw["file"] = str(self._path(kw["file"]))
+        shown = p if replace else dest
+        ui.out(f"\n{cyan_arrow()} {ui.bold(op)} {p}" + (ui.red(" (replaces it)") if replace else f" to {dest.name}"))
+        d = self._gate("media", auto_ok=not replace)
+        if d.action != "run":
+            self.memory.log_action("media " + op, str(shown), "declined:" + d.text)
+            return self._declined(d)
+        args = {k: v for k, v in kw.items() if k in ("start", "end", "exact", "track", "file", "title", "language")}
+        try:
+            out = media.edit(p, op, dest, **args)
+        except (ValueError, RuntimeError) as e:
+            return f"Error: {e}"
+        if replace:
+            out.replace(p)
+            out = p
+        self.memory.log_action("media " + op, str(out), "approved")
+        self._wrote(out, f"{op} of {p.name}", "media")
+        try:
+            summary = media.describe_tracks(media.probe(out))
+        except (ValueError, RuntimeError):
+            summary = ""
+        return f"Wrote {out}.\n{summary}"
 
     _CHANGE_KINDS = ("file.", "screen.window.", "screen.focus", "browser.", "web.", "blender.", "craft.", "action.", "plan.")
 

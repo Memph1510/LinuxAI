@@ -158,6 +158,9 @@ CHECKS = [
 # agreement the AI proposes stays unconfirmed until the human confirms it. Scripts: image/vmcheck/.
 VMCHECK = Path(__file__).resolve().parent / "vmcheck"
 LATE_CHECKS = [
+    ("media: a video keeps its transcript inside and is trimmed by track; the looker is running",
+     "chmod 644 /tmp/media.py; runuser -u linuxai -- python3 /tmp/media.py",
+     r"kept a transcript track and a description read 2 trimmed True labels True exiftool True looker active", 300),
     ("mail sink over TLS, trusted by this VM; the core set up to send to it",
      "cd /tmp && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"
      " -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout sink.key -out sink.crt 2>/dev/null"
@@ -369,6 +372,7 @@ def main() -> int:
         copy_in(con, VMCHECK / "smtp_sink.py", "/tmp/smtp_sink.py")
         copy_in(con, VMCHECK / "mail_and_agreements.py", "/tmp/vmcheck.py")
         copy_in(con, VMCHECK / "ai_account.py", "/tmp/aicheck.py")
+        copy_in(con, VMCHECK / "media.py", "/tmp/media.py")
         for name, cmd, expect, *limit in LATE_CHECKS:
             out = con.run(cmd, limit[0] if limit else 180)
             ok = re.search(expect, out, re.M) is not None
