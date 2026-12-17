@@ -172,7 +172,7 @@ Excel, PowerPoint, OpenDocument and PDF files as text; files the AI writes carry
 (`user.linuxai.*` extended attributes) and a `file.changed` event; `files` labels, finds, exports Markdown to Word
 and CSV to Excel, and lists recent changes across files, windows, pages and plans. Standard library only.
 
-**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file: labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
+**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file (the look only after the human turns it on with `LINUXAI_LOOK=on`; until then nothing is sent): labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
 
 **The Workspace is chat-first (draft, Dec 2026):** the conversation runs as the human's user service `linuxai-conversation` (`cortex converse`), and the Workspace page shows it beside a files view and a document view. The agent's words, work and confirmations go to the page through `ui.set_backend`, so the terminal and the page share one code path. The browser organ's `talk` op forwards only six operations to the conversation's socket. See docs/VIEWS.md. Boot check: image/vmcheck/talk.py.
 
