@@ -53,11 +53,12 @@ def clear_point(win, run):
         except (OSError, ValueError, KeyError):
             continue
     (wx, wy), (ww, wh) = win["at"], win["size"]
-    for fx, fy in ((0.5, 0.5), (0.2, 0.8), (0.2, 0.2), (0.8, 0.8)):
+    # The cards sit at the top right, so try the window's lower left first, even if the layer list came back empty.
+    for fx, fy in ((0.15, 0.85), (0.15, 0.5), (0.5, 0.85), (0.5, 0.5), (0.85, 0.85)):
         x, y = wx + int(ww * fx), wy + int(wh * fy)
         if not any(cx <= x < cx + cw and cy <= y < cy + ch for cx, cy, cw, ch in cards):
-            return x, y
-    return wx + ww // 2, wy + wh // 2
+            return (x, y), cards
+    return (wx + ww // 5, wy + wh * 4 // 5), cards
 
 
 def listen_binds(run):
@@ -109,7 +110,7 @@ def main():
         print("no test window", "display", display, "terminal", "running" if term.poll() is None else f"exited {term.returncode}",
               "windows", [(w.get("app"), w.get("title")) for w in seen], "log", Path("/tmp/hands-foot.log").read_text()[-300:])
         return
-    x, y = clear_point(win, run)
+    (x, y), cards = clear_point(win, run)
     heard = listen_binds(run)
     t0 = time.time()
     states = {"before": ask({"op": "input"}).get("input")}
@@ -136,8 +137,9 @@ def main():
     # Details first (what Hyprland reported and when, the hands' state at each step, any refusals, short), then the
     # line the boot test matches, so a failure's tail shows both.
     short = {k: str(v.get("error"))[:60] for k, v in {"move": moved, "click": clicked, "type": typed, "key": entered,
-                                                       "resume": by_human, "after": after}.items() if not v.get("ok")}
-    print("at", (x, y), "heard", [(round(t - t0, 2), w) for t, w in heard], "states", states, "refused", short)
+                                                       "resume": by_human, "after": after,
+                                                       "ai click": ai_click}.items() if not v.get("ok")}
+    print("window", win.get("at"), win.get("size"), "cards", cards, "at", (x, y), "heard", [(round(t - t0, 2), w) for t, w in heard], "states", states, "refused", short)
     print("moved", moved.get("ok"), "clicked", clicked.get("ok"), "typed", typed.get("ok") and entered.get("ok"),
           "line arrived", "hands ok" in got, "stopped", "stopped" in str(refused.get("error", "")),
           "AI can't resume", not by_ai.get("ok"), "human resumes", bool(by_human.get("ok")), "works again", after.get("ok"),

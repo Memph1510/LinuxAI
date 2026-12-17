@@ -39,7 +39,10 @@ mouse and keyboard like you would (`core/src/hands.rs`):
   and the wheel go through Wayland's virtual pointer (`zwlr_virtual_pointer_v1`).
 - `key {key}` ("ctrl+s", "enter", "alt+f4") and `type {text}` go to the focused window, through Wayland's virtual
   keyboard (`zwp_virtual_keyboard_v1`) with a keymap made for exactly the keys needed, so any character types
-  whatever your own layout. Focus is checked again every 16 keys; if it moved, typing stops there.
+  whatever your own layout. Each key sits where a US keyboard has that key (Enter on Enter, e on e), and other
+  characters sit on plain character keys, never on Escape or a modifier: Hyprland reads its key bindings by
+  position, so the AI's typing can't set off your Esc stop or a shortcut. Focus is checked again every 16 keys;
+  if it moved, typing stops there.
 - No portal, no root, no uinput: the compositor organ already runs in your session.
 
 **Your OK, per app.** Using an app this way acts as you would there (in a terminal it runs commands as you), so the

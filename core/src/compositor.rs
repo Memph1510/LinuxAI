@@ -510,10 +510,16 @@ impl Organ {
                 let w0 = (w0.get("address").is_some()).then_some(w0);
                 let app = self.may_use(req, w0.as_ref(), op)?;
                 let at = w0.as_ref().map(|w| w["address"].clone()).unwrap_or(Value::Null);
-                let (syms, idx) = hands::layout(&strokes);
-                dev.load_keys(&syms)?;
-                for (n, (s, i)) in strokes.iter().zip(idx).enumerate() {
+                let mut keys = Vec::new();
+                for (syms, idx) in hands::layout(&strokes) {
+                    // Each run of keys loads its own keymap just before its first key.
+                    keys.extend(idx.into_iter().enumerate().map(|(j, i)| ((j == 0).then(|| syms.clone()), i)));
+                }
+                for (n, (s, (load, i))) in strokes.iter().zip(keys).enumerate() {
                     step()?;
+                    if let Some(syms) = load {
+                        dev.load_keys(&syms)?;
+                    }
                     if n > 0 && n % 16 == 0 {
                         let now_at = focused()?.get("address").cloned().unwrap_or(Value::Null);
                         if now_at != at {

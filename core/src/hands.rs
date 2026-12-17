@@ -136,32 +136,100 @@ pub fn text_strokes(text: &str) -> Result<Vec<Stroke>, String> {
         .collect()
 }
 
-/// An xkb keymap where key i (evdev code i + 1) types `syms[i]`, the way wtype does it: whatever the human's own
-/// layout, the AI's keyboard types exactly these characters. Keysyms are written as numbers, so no name table.
-pub fn keymap(syms: &[u32]) -> String {
+/// Where a key sits on a US keyboard (xkb keycodes). Hyprland matches its key bindings by keycode against the
+/// human's own layout, not the AI keyboard's keymap: a key the AI types on keycode 9 reads to Hyprland as Escape,
+/// which is the human's stop key. So each key goes where a US keyboard has that same key (Escape only on Escape,
+/// Super+e still on e), and every other character goes on a key that only types a character.
+fn us_code(sym: u32) -> Option<u32> {
+    const ROWS: [(&str, u32); 4] = [("1234567890-=", 10), ("qwertyuiop[]", 24), ("asdfghjkl;'`", 38), ("zxcvbnm,./", 52)];
+    if let Some(c) = char::from_u32(sym).filter(|_| sym < 0x80) {
+        for (row, first) in ROWS {
+            if let Some(i) = row.find(c) {
+                return Some(first + i as u32);
+            }
+        }
+        return match c {
+            '\\' => Some(51),
+            ' ' => Some(65),
+            _ => None,
+        };
+    }
+    Some(match sym {
+        ESCAPE => 9,
+        0xff08 => 22,  // BackSpace
+        0xff09 => 23,  // Tab
+        0xff0d => 36,  // Return
+        0xffbe..=0xffc7 => 67 + (sym - 0xffbe), // F1 to F10
+        0xffc8 => 95,  // F11
+        0xffc9 => 96,  // F12
+        0xff50 => 110, // Home
+        0xff52 => 111, // Up
+        0xff55 => 112, // Page Up
+        0xff51 => 113, // Left
+        0xff53 => 114, // Right
+        0xff57 => 115, // End
+        0xff54 => 116, // Down
+        0xff56 => 117, // Page Down
+        0xff63 => 118, // Insert
+        0xffff => 119, // Delete
+        _ => return None,
+    })
+}
+
+/// The US keys that type only a character: the place for characters a US keyboard doesn't have on a key of their own
+/// (capitals, symbols, other alphabets). Never a modifier, Escape or a media key, which a binding might use.
+fn spare_codes() -> impl Iterator<Item = u32> {
+    (10..=21).chain(24..=35).chain(38..=49).chain(51..=61).chain(std::iter::once(65))
+}
+
+/// The keycode for each keysym (all distinct), or None when there aren't enough character keys for them all.
+pub fn codes(syms: &[u32]) -> Option<Vec<u32>> {
+    let mut out: Vec<Option<u32>> = syms.iter().map(|s| us_code(*s)).collect();
+    let taken: Vec<u32> = out.iter().flatten().copied().collect();
+    let mut spare = spare_codes().filter(|c| !taken.contains(c));
+    for slot in out.iter_mut().filter(|c| c.is_none()) {
+        *slot = Some(spare.next()?);
+    }
+    out.into_iter().collect()
+}
+
+/// An xkb keymap where the AI's key i types `syms[i]` from keycode `codes(syms)[i]`, the way wtype does it:
+/// whatever the human's own layout, the AI's keyboard types exactly these characters. Keysyms are written as
+/// numbers, so no name table.
+pub fn keymap(syms: &[u32]) -> Result<String, String> {
+    let codes = codes(syms).ok_or("too many different keys for one keymap")?;
     let mut k = String::from("xkb_keymap {\nxkb_keycodes \"linuxai\" {\nminimum = 8;\n");
-    k.push_str(&format!("maximum = {};\n", syms.len() + 9));
-    for i in 0..syms.len() {
-        k.push_str(&format!("<K{i}> = {};\n", i + 9));
+    k.push_str(&format!("maximum = {};\n", codes.iter().max().copied().unwrap_or(8).max(9) + 1));
+    for (i, c) in codes.iter().enumerate() {
+        k.push_str(&format!("<K{i}> = {c};\n"));
     }
     k.push_str("};\nxkb_types \"linuxai\" { include \"complete\" };\nxkb_compatibility \"linuxai\" { include \"complete\" };\nxkb_symbols \"linuxai\" {\n");
     for (i, s) in syms.iter().enumerate() {
         k.push_str(&format!("key <K{i}> {{[ 0x{s:x} ]}};\n"));
     }
     k.push_str("};\n};\n");
-    k
+    Ok(k)
 }
 
-/// The distinct keysyms these strokes need, in first-use order, and each stroke's key index.
-pub fn layout(strokes: &[Stroke]) -> (Vec<u32>, Vec<usize>) {
-    let mut syms: Vec<u32> = Vec::new();
-    let idx = strokes.iter().map(|s| {
-        syms.iter().position(|x| *x == s.sym).unwrap_or_else(|| {
-            syms.push(s.sym);
-            syms.len() - 1
-        })
-    }).collect();
-    (syms, idx)
+/// The strokes in runs that each fit one keymap: for each run, its distinct keysyms in first-use order, and each
+/// stroke's key index. Long text with many different characters takes more than one keymap.
+pub fn layout(strokes: &[Stroke]) -> Vec<(Vec<u32>, Vec<usize>)> {
+    let mut runs: Vec<(Vec<u32>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
+    for s in strokes {
+        let (syms, idx) = runs.last_mut().expect("never empty");
+        if let Some(i) = syms.iter().position(|x| *x == s.sym) {
+            idx.push(i);
+            continue;
+        }
+        syms.push(s.sym);
+        if codes(syms).is_none() {
+            syms.pop();
+            runs.push((vec![s.sym], vec![0]));
+        } else {
+            idx.push(syms.len() - 1);
+        }
+    }
+    runs
 }
 
 /// Mouse buttons as evdev codes (linux/input-event-codes.h).
@@ -336,7 +404,7 @@ pub trait Device: Send {
     fn button(&mut self, code: u32, down: bool) -> Result<(), String>;
     /// Wheel notches: positive is down or right.
     fn scroll(&mut self, down: i32, right: i32) -> Result<(), String>;
-    /// Make key i type `syms[i]` from now on.
+    /// Make key i type `syms[i]` from now on (at most what one keymap holds: see `layout`).
     fn load_keys(&mut self, syms: &[u32]) -> Result<(), String>;
     fn key(&mut self, index: usize, mods: u32, down: bool) -> Result<(), String>;
     /// Let go of everything held (after a stop or an error).
@@ -421,7 +489,7 @@ mod wl {
         queue: EventQueue<State>,
         pointer: ZwlrVirtualPointerV1,
         keyboard: ZwpVirtualKeyboardV1,
-        keys: usize,
+        codes: Vec<u32>,
         held_buttons: Vec<u32>,
         held_keys: Vec<usize>,
         start: std::time::Instant,
@@ -439,7 +507,7 @@ mod wl {
                 .map_err(|e| format!("the screen offers no virtual keyboard (zwp_virtual_keyboard_manager_v1): {e}"))?;
             let pointer = pm.create_virtual_pointer(Some(&seat), &qh, ());
             let keyboard = km.create_virtual_keyboard(&seat, &qh, ());
-            let mut w = Wayland { queue, pointer, keyboard, keys: 0, held_buttons: Vec::new(), held_keys: Vec::new(), start: std::time::Instant::now() };
+            let mut w = Wayland { queue, pointer, keyboard, codes: Vec::new(), held_buttons: Vec::new(), held_keys: Vec::new(), start: std::time::Instant::now() };
             w.load_keys(&[0x20])?; // a keyboard needs a keymap before anything else
             Ok(w)
         }
@@ -480,7 +548,7 @@ mod wl {
         }
 
         fn load_keys(&mut self, syms: &[u32]) -> Result<(), String> {
-            let map = super::keymap(syms);
+            let map = super::keymap(syms)?;
             // SAFETY: memfd_create takes a NUL-terminated name and flags; the result is checked before use.
             let fd = unsafe { libc::memfd_create(c"linuxai-keymap".as_ptr(), libc::MFD_CLOEXEC) };
             if fd < 0 {
@@ -492,19 +560,17 @@ mod wl {
             bytes.push(0);
             std::io::Write::write_all(&mut f, &bytes).map_err(|e| format!("keymap: {e}"))?;
             self.keyboard.keymap(1, f.as_fd(), bytes.len() as u32); // 1: XKB_V1
-            self.keys = syms.len();
+            self.codes = super::codes(syms).ok_or("too many different keys for one keymap")?;
             self.sync()
         }
 
         fn key(&mut self, index: usize, mods: u32, down: bool) -> Result<(), String> {
-            if index >= self.keys {
-                return Err("no such key".into());
-            }
+            let code = *self.codes.get(index).ok_or("no such key")? - 8; // evdev code = xkb keycode - 8
             let t = self.time();
             if down {
                 self.keyboard.modifiers(mods, 0, 0, 0);
             }
-            self.keyboard.key(t, index as u32 + 1, if down { 1 } else { 0 });
+            self.keyboard.key(t, code, if down { 1 } else { 0 });
             if !down {
                 self.keyboard.modifiers(0, 0, 0, 0);
             }
@@ -523,7 +589,9 @@ mod wl {
                 self.pointer.frame();
             }
             for k in std::mem::take(&mut self.held_keys) {
-                self.keyboard.key(t, k as u32 + 1, 0);
+                if let Some(c) = self.codes.get(k) {
+                    self.keyboard.key(t, c - 8, 0);
+                }
             }
             self.keyboard.modifiers(0, 0, 0, 0);
             let _ = self.sync();
@@ -571,13 +639,47 @@ mod tests {
     #[test]
     fn a_keymap_holds_exactly_the_keys_needed() {
         let s = text_strokes("abca€").unwrap();
-        let (syms, idx) = layout(&s);
-        assert_eq!(syms, vec![0x61, 0x62, 0x63, 0x0100_20ac]);
-        assert_eq!(idx, vec![0, 1, 2, 0, 3]);
-        let k = keymap(&syms);
-        assert!(k.contains("maximum = 13;"), "{k}");
-        assert!(k.contains("<K3> = 12;"));
+        let runs = layout(&s);
+        assert_eq!(runs.len(), 1);
+        let (syms, idx) = &runs[0];
+        assert_eq!(syms, &vec![0x61, 0x62, 0x63, 0x0100_20ac]);
+        assert_eq!(idx, &vec![0, 1, 2, 0, 3]);
+        let k = keymap(syms).unwrap();
+        assert!(k.contains("<K0> = 38;"), "a sits where a US keyboard has a: {k}");
+        assert!(k.contains("<K2> = 54;"), "{k}");
+        assert!(k.contains("<K3> = 10;"), "the euro sign takes the first free character key: {k}");
+        assert!(k.contains("maximum = 57;"), "one past the highest key, b on 56: {k}");
         assert!(k.contains("key <K3> {[ 0x10020ac ]};"));
+    }
+
+    #[test]
+    fn the_ais_typing_never_lands_on_the_humans_stop_key() {
+        // Hyprland reads keycode 9 as Escape whatever the AI's keymap says, so only a real Escape may use it.
+        let text = text_strokes("hello there, WORLD! 123 ~ é ü € π").unwrap();
+        for (syms, _) in layout(&text) {
+            let c = codes(&syms).unwrap();
+            assert!(!c.contains(&9), "{syms:x?} -> {c:?}");
+            for bad in [37, 50, 62, 64, 66, 105, 108, 133, 134] {
+                assert!(!c.contains(&bad), "a modifier's keycode {bad} used: {c:?}");
+            }
+        }
+        assert_eq!(codes(&[ESCAPE]).unwrap(), vec![9]);
+        assert_eq!(codes(&[0xff0d, 0x65]).unwrap(), vec![36, 26], "Return on Return, e on e");
+    }
+
+    #[test]
+    fn text_with_many_different_characters_takes_several_keymaps() {
+        let all: String = (0x21u8..0x7f).map(|b| b as char).chain("éèêëàâäôöûüçñ".chars()).collect();
+        let s = text_strokes(&all).unwrap();
+        let runs = layout(&s);
+        assert!(runs.len() > 1);
+        assert_eq!(runs.iter().map(|(_, i)| i.len()).sum::<usize>(), s.len(), "every stroke in exactly one run");
+        let mut back = Vec::new();
+        for (syms, idx) in &runs {
+            assert!(codes(syms).is_some());
+            back.extend(idx.iter().map(|i| syms[*i]));
+        }
+        assert_eq!(back, s.iter().map(|x| x.sym).collect::<Vec<_>>(), "same keys, same order");
     }
 
     #[test]
