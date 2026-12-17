@@ -335,7 +335,7 @@ def main() -> int:
             out = con.run(cmd, limit[0] if limit else 180)
             ok = re.search(expect, out, re.M) is not None
             failed += not ok
-            print(f"  {'✓' if ok else '✗'} {name}" + ("" if ok else f"\n      got: {out[-300:]!r}"), flush=True)
+            print(f"  {'✓' if ok else '✗'} {name}" + ("" if ok else f"\n      got: {out[-1500:]!r}"), flush=True)
         shots = Path(args.shots)
         shots.mkdir(parents=True, exist_ok=True)
         if "yes" in con.run("pgrep -x Hyprland >/dev/null && echo yes", 30):
@@ -380,7 +380,7 @@ def main() -> int:
             out = con.run(cmd, limit[0] if limit else 180)
             ok = re.search(expect, out, re.M) is not None
             failed += not ok
-            print(f"  {'✓' if ok else '✗'} {name}" + ("" if ok else f"\n      got: {out[-300:]!r}"), flush=True)
+            print(f"  {'✓' if ok else '✗'} {name}" + ("" if ok else f"\n      got: {out[-1500:]!r}"), flush=True)
     finally:
         qemu.terminate()
     print("PASS" if not failed else f"FAIL ({failed} checks)")
