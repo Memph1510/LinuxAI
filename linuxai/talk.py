@@ -16,12 +16,14 @@ Requests are one line of JSON each, like the core's:
   files {query}         your files: the ones whose name or labels match, or with no query the newest
   open {path}           one of your files as data: a document's words, a recording's tracks and transcript, a photo's
                         description, labels, and a small picture
+  artifact {id, version}  something the AI made for you (a page, a drawing, a write-up): one version, to show
 
 The conversation is a list of entries, each with an id and the revision it last changed at:
   human  what you said            ai  the AI's words
   work   what it did (commands, reads, results), shown folded
   confirm  a step waiting for your yes: {kind, summary, editable, prefix, decided}
   question  a question for you: {options, answered}
+  artifact  something it made for you to look at, beside the conversation: {artifact: {id, title, kind, version}}
 """
 
 from __future__ import annotations
@@ -39,13 +41,13 @@ import threading
 import time
 from pathlib import Path
 
-from . import files, media, ui
+from . import artifacts, files, media, ui
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 MAX_ENTRIES = 400              # the conversation shown; the Agent keeps its own history
 MAX_WORK = 20_000              # characters of one stretch of work kept for the page (the rest is in the log)
 MAX_OPEN_TEXT = 200_000        # characters of a file's text sent to the page
-OPS = ("say", "history", "decide", "stop", "files", "open")
+OPS = ("say", "history", "decide", "stop", "files", "open", "artifact")
 
 
 def socket_path() -> str:
@@ -158,6 +160,12 @@ class Conversation:
             e["answered"] = ans or "(no answer)"
             self._touch(e)
         return ans
+
+    def artifact(self, info: dict) -> None:
+        """The AI made (or changed) an artifact: a card in the conversation; the page opens it beside the chat."""
+        keep = {k: info.get(k) for k in ("id", "title", "kind", "version", "note")}
+        with self.cond:
+            self._add("artifact", str(info.get("title", "")), artifact=keep)
 
     def ask(self, prompt: str) -> str:
         return self.question(ANSI.sub("", prompt).strip().rstrip(">:").strip() or "Your answer?", [])
@@ -299,6 +307,9 @@ def open_file(path: str) -> dict:
     if not p.is_relative_to(_home().resolve()) or not p.is_file():
         return {"ok": False, "error": "only your own files, in your home folder"}
     r: dict = {"ok": True, "path": str(p), "name": p.name, "labels": files.labels(p), "size": p.stat().st_size}
+    art = artifacts.which(p)
+    if art:
+        r["artifact"] = {"id": art[0], "version": art[1]}
     k = media.kind(p)
     ext = p.suffix.lower()
     try:
@@ -330,6 +341,15 @@ def open_file(path: str) -> dict:
     return r
 
 
+def open_artifact(aid: str, version=None) -> dict:
+    """One version of an artifact, for the Workspace to show (in its locked box)."""
+    try:
+        r = artifacts.read(aid, int(version) if version not in (None, "") else None)
+    except (artifacts.ArtifactError, OSError) as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **r}
+
+
 # -- the socket -----------------------------------------------------------------------------------------------------
 
 def _peer_uid(conn: socket.socket) -> int:
@@ -352,6 +372,8 @@ def handle(convo: Conversation, req: dict) -> dict:
             return list_files(str(req.get("query", "")))
         if op == "open":
             return open_file(str(req.get("path", "")))
+        if op == "artifact":
+            return open_artifact(str(req.get("id", "")), req.get("version"))
     except (TypeError, ValueError) as e:
         return {"ok": False, "error": str(e)}
     return {"ok": False, "error": f"unknown request {op!r} (requests: {', '.join(OPS)})"}

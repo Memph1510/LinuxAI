@@ -48,6 +48,15 @@ def say(text: str) -> None:
     out(text, end="")
 
 
+def artifact(info: dict) -> None:
+    """Something the AI made for the human to look at: a card in the conversation that opens beside it."""
+    if _backend is not None and hasattr(_backend, "artifact"):
+        _backend.artifact(info)
+        return
+    v = f" (version {info['version']})" if info.get("version", 1) > 1 else ""
+    out(magenta("◆ ") + f"{info.get('title', 'artifact')}{v}: " + dim(str(info.get("path", ""))))
+
+
 def ask(prompt: str) -> str:
     """Read one line from the human. EOF counts as an empty answer."""
     if _backend is not None:
