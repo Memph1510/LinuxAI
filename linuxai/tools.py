@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import sysinfo, ui
+from . import files, sysinfo, ui
 from .config import Config
 from .memory import Memory
 
@@ -432,6 +432,23 @@ TOOLS = [
           {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"},
            "why": {"type": "string"}},
           ["path", "old_text", "new_text", "why"]),
+    _tool("files",
+          "Files as data. read_file already reads Word, Excel, PowerPoint, OpenDocument and PDF files as text and shows "
+          "a file's labels. label: write what a file is onto the file itself (about, tags, source), so a later search "
+          "finds it; files you write are labelled for you. find: files whose name or labels hold every word. export: "
+          "a Word file from Markdown or an Excel file from CSV, beside the original, for sending to people who use "
+          "Office (keep working in the plain file). changes: what changed lately, files, windows, pages, plans and "
+          "actions, in one list.",
+          {"op": {"type": "string", "enum": ["label", "find", "export", "changes"]},
+           "path": {"type": "string", "description": "label, export: the file."},
+           "about": {"type": "string", "description": "label: one line on what this file is."},
+           "tags": {"type": "string", "description": "label: a few words, comma-separated."},
+           "source": {"type": "string", "description": "label: where it came from (a sender, a site)."},
+           "query": {"type": "string", "description": "find: words to look for."},
+           "under": {"type": "string", "description": "find: the folder to look in (default your home folder)."},
+           "to": {"type": "string", "enum": ["docx", "xlsx"], "description": "export: the format."},
+           "minutes": {"type": "integer", "description": "changes: how far back (default 60)."}},
+          ["op"]),
     _tool("ask_human",
           "Ask the human a question and wait for the answer. Use it whenever their intent is ambiguous, a "
           "decision is a matter of preference, or they likely know something you would otherwise spend "
@@ -1029,14 +1046,24 @@ class Toolbox:
         if new_only:
             return self._new_lines(p, int(limit or 400))
         self._seen_key = f"file:{p.resolve()}:{offset}:{limit}"
-        lines = p.read_text(errors="replace").splitlines()
+        lab = files.labels(p)
+        head = ("[Labels on this file: " + "; ".join(f"{k}: {v}" for k, v in lab.items()) + "]\n") if lab else ""
+        if p.suffix.lower() in files.DOCUMENTS:
+            try:
+                text = files.read_document(p)
+            except (ValueError, OSError, KeyError) as e:
+                return f"Error: couldn't read {p.name} as a document: {e}"
+            self.outside_seen = True  # a document's words may come from anyone, wherever it's kept
+            lines = text.splitlines()
+        else:
+            lines = p.read_text(errors="replace").splitlines()
         start = max(int(offset or 1), 1)
         n = int(limit or 400)
         chunk = lines[start - 1:start - 1 + n]
         ui.out(ui.dim(f"\n  read {p} ({len(chunk)} of {len(lines)} lines)"))
         body = "\n".join(f"{i:>5}  {l}" for i, l in enumerate(chunk, start))
         more = f"\n... {len(lines) - (start - 1 + n)} more lines" if start - 1 + n < len(lines) else ""
-        return body + more
+        return head + body + more
 
     def _new_lines(self, p: Path, limit: int) -> str:
         """The lines added to a file (a log, say) since the AI last looked, in this or any earlier conversation."""
@@ -1098,7 +1125,17 @@ class Toolbox:
             return (f"Error: permission denied writing {p}. For system files, write to a temp file and "
                     f"install it with run_command (e.g. sudo install -m644 /tmp/x {p}).")
         self.memory.log_action(kind, str(p), "approved", 0, "\n".join(diff)[:4000])
+        self._wrote(p, why, kind)
         return f"Wrote {p} ({len(new)} bytes)."
+
+    def _wrote(self, p: Path, why: str, kind: str) -> None:
+        """A file the AI wrote: labelled on the file itself, and on the change list beside windows, pages and plans."""
+        files.mark_written(p, why)
+        if self.core and not self.mind:
+            try:
+                self.core.request("event", kind="file.changed", data={"path": str(p), "by": "ai", "how": kind, "why": why[:200]})
+            except (OSError, ValueError):
+                pass  # the change list is a convenience; the file is written either way
 
     def t_write_file(self, path: str, content: str, why: str = "") -> str:
         if not _str(content):
@@ -1114,6 +1151,75 @@ class Toolbox:
         if count != 1:
             return f"Error: old_text occurs {count} times in {p}; it must occur exactly once."
         return self._write(p, text.replace(old_text, new_text, 1), why, "edit")
+
+    def t_files(self, op: str, **kw: Any) -> str:
+        if op == "find":
+            q = kw.get("query") or ""
+            if not _str(q) or not q.strip():
+                raise _Invalid("find needs query")
+            root = self._path(kw["under"]) if kw.get("under") else Path.home()
+            hits = files.find(q, [root])
+            if not hits:
+                return f"No files under {root} have {q!r} in their name or labels."
+            return "\n".join(f"{h['path']}  ({h['modified']})" + (
+                "  " + "; ".join(f"{k}: {v}" for k, v in h["labels"].items() if k in ("about", "tags", "source", "made_by"))
+                if h.get("labels") else "") for h in hits)
+        if op == "changes":
+            return self._changes(int(kw.get("minutes") or 60))
+        if op not in ("label", "export"):
+            raise _Invalid("op must be label, find, export or changes")
+        if self.mind:
+            return "Working behind the scenes, files can't be labelled or exported here: submit_plan, or wait for the human."
+        p = self._path(kw.get("path") or "")
+        if not p.is_file():
+            return f"Error: no file at {p}"
+        if op == "label":
+            fields = {k: kw.get(k) for k in ("about", "tags", "source") if kw.get(k) is not None}
+            if not fields:
+                raise _Invalid("label needs about, tags or source")
+            ui.out(f"\n{cyan_arrow()} {ui.bold('label')} {p}: " + "; ".join(f"{k}: {v}" for k, v in fields.items()))
+            d = self._gate("label", auto_ok=True)
+            if d.action != "run":
+                return self._declined(d)
+            problem = files.label(p, **fields)
+            return f"Error: {problem}" if problem else f"Labelled {p.name}."
+        to = kw.get("to") or ""
+        try:
+            dest, data = files.export(p, to)
+        except ValueError as e:
+            return f"Error: {e}"
+        ui.out(f"\n{cyan_arrow()} {ui.bold('export')} {p} to {dest}" + (ui.red(" (replaces it)") if dest.exists() else ""))
+        d = self._gate("export", auto_ok=False)
+        if d.action != "run":
+            self.memory.log_action("export", str(dest), "declined:" + d.text)
+            return self._declined(d)
+        dest.write_bytes(data)
+        self.memory.log_action("export", str(dest), "approved")
+        self._wrote(dest, f"exported from {p.name}", "export")
+        return f"Wrote {dest} ({len(data):,} bytes). Keep editing {p.name}; export again before sending."
+
+    _CHANGE_KINDS = ("file.", "screen.window.", "screen.focus", "browser.", "web.", "blender.", "craft.", "action.", "plan.")
+
+    def _changes(self, minutes: int) -> str:
+        if not self.core:
+            return "Error: the change list comes from the core, which isn't running."
+        last = self.core.request("events", since=0, limit=0).get("last", 0)
+        evs = self.core.request("events", since=max(0, last - 2000), limit=2000).get("events", [])
+        since = time.time() - minutes * 60
+        rows = []
+        for e in evs:
+            if e.get("ts", 0) < since or not e.get("kind", "").startswith(self._CHANGE_KINDS):
+                continue
+            d = e.get("data") or {}
+            what = ", ".join(f"{k}: {str(v)[:80]}" for k, v in d.items()
+                             if k in ("path", "why", "title", "app", "url", "name", "plan", "verb", "target", "error", "file")
+                             and v not in (None, ""))
+            if not e["kind"].startswith(("file.", "action.", "plan.")):
+                self.outside_seen = True  # window titles and pages can carry anyone's words
+            rows.append(f"{time.strftime('%H:%M', time.localtime(e['ts']))}  {e['kind']}  {what}")
+        if not rows:
+            return f"Nothing changed in the last {minutes} minutes."
+        return "\n".join(rows[-150:]) + (f"\n({len(rows) - 150} earlier changes left out)" if len(rows) > 150 else "")
 
     def t_ask_human(self, question: str, options: list[str] | None = None) -> str:
         answer = self.asker(question, [o for o in (options or []) if _str(o)])
