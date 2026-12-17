@@ -436,7 +436,16 @@ mod tests {
             f.srcdoc = '<script>fetch("' + u + '/frame").catch(() => {{}}); setTimeout(() => {{ location.href = "' + u + '/away?secret=1" }}, 100)<\/script>';
             document.body.appendChild(f); return true; }})()"#)).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
-        assert!(net.accept().is_err(), "nothing in the Workspace reached the network");
+        let mut reached = Vec::new();
+        while let Ok((mut c, _)) = net.accept() {
+            use std::io::Read;
+            let _ = c.set_nonblocking(false);
+            let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 200];
+            let n = c.read(&mut buf).unwrap_or(0);
+            reached.push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("(connected, sent nothing)").to_string());
+        }
+        assert!(reached.is_empty(), "nothing in the Workspace reached the network: {reached:?}");
         b.eval(&ws, r#"linuxai(JSON.stringify({id: 23, op: "pages"}))"#).unwrap();
         assert_eq!(wait_for(&b, &ws, "window.__r[23]")["ok"], true, "the Workspace still works");
 
