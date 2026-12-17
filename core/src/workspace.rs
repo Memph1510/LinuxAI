@@ -434,23 +434,30 @@ mod tests {
 
         // Nothing in the Workspace's tab reaches the network: not a request, a picture, or a frame sending itself
         // to a web address (which a frame's sandbox doesn't stop on its own).
-        let net = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = net.local_addr().unwrap().port();
-        net.set_nonblocking(true).unwrap();
-        b.eval(&ws, &format!(r#"(() => {{ const u = "http://127.0.0.1:{port}";
-            fetch(u + "/page").catch(() => {{}}); new Image().src = u + "/picture.png";
+        // One listener for each way out, so a failure says which one got through.
+        let ways = ["page", "picture", "frame", "away"];
+        let nets: Vec<_> = ways.iter().map(|_| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            l
+        }).collect();
+        let port = |i: usize| nets[i].local_addr().unwrap().port();
+        b.eval(&ws, &format!(r#"(() => {{ const u = p => "http://127.0.0.1:" + p;
+            fetch(u({}) + "/page").catch(() => {{}}); new Image().src = u({}) + "/picture.png";
             const f = document.createElement("iframe"); f.sandbox = "allow-scripts";
-            f.srcdoc = '<script>fetch("' + u + '/frame").catch(() => {{}}); setTimeout(() => {{ location.href = "' + u + '/away?secret=1" }}, 100)<\/script>';
-            document.body.appendChild(f); return true; }})()"#)).unwrap();
+            f.srcdoc = '<script>fetch("' + u({}) + '/frame").catch(() => {{}}); setTimeout(() => {{ location.href = "' + u({}) + '/away?secret=1" }}, 100)<\/script>';
+            document.body.appendChild(f); return true; }})()"#, port(0), port(1), port(2), port(3))).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
         let mut reached = Vec::new();
-        while let Ok((mut c, _)) = net.accept() {
-            use std::io::Read;
-            let _ = c.set_nonblocking(false);
-            let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut buf = [0u8; 200];
-            let n = c.read(&mut buf).unwrap_or(0);
-            reached.push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("(connected, sent nothing)").to_string());
+        for (way, net) in ways.iter().zip(&nets) {
+            while let Ok((mut c, _)) = net.accept() {
+                use std::io::Read;
+                let _ = c.set_nonblocking(false);
+                let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 200];
+                let n = c.read(&mut buf).unwrap_or(0);
+                reached.push(format!("{way}: {}", String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("(connected, sent nothing)")));
+            }
         }
         let inner = organ.workspace.lk().as_ref().map(|w| w.inner.lk().len());
         assert!(reached.is_empty(), "nothing in the Workspace reached the network: {reached:?} (frames on their own: {inner:?})");
