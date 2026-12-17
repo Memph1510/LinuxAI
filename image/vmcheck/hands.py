@@ -53,8 +53,9 @@ def clear_point(win, run):
         except (OSError, ValueError, KeyError):
             continue
     (wx, wy), (ww, wh) = win["at"], win["size"]
-    # The cards sit at the top right, so try the window's lower left first, even if the layer list came back empty.
-    for fx, fy in ((0.15, 0.85), (0.15, 0.5), (0.5, 0.85), (0.5, 0.5), (0.85, 0.85)):
+    # The cards sit at the top right, so try the window's lower left first (a grid, bottom row first), even if the
+    # layer list came back empty. The card layer can cover most of a narrow window on the right.
+    for fy, fx in ((fy / 20, fx / 10) for fy in range(19, 0, -1) for fx in range(1, 10)):
         x, y = wx + int(ww * fx), wy + int(wh * fy)
         if not any(cx <= x < cx + cw and cy <= y < cy + ch for cx, cy, cw, ch in cards):
             return (x, y), cards
