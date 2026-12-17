@@ -1,0 +1,15 @@
+[Unit]
+Description=LinuxAI looker (new photos, videos and recordings understood once, kept inside the file)
+# Not for root: an admin logging in on a console gets no LinuxAI services.
+ConditionUser=!root
+
+[Service]
+EnvironmentFile=-%h/.config/linuxai/env
+ExecStart=/usr/local/bin/cortex look-watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
