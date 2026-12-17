@@ -158,6 +158,12 @@ CHECKS = [
 # agreement the AI proposes stays unconfirmed until the human confirms it. Scripts: image/vmcheck/.
 VMCHECK = Path(__file__).resolve().parent / "vmcheck"
 LATE_CHECKS = [
+    # The AI's hands on the real screen: click into a window and type through the virtual keyboard, the stop that only
+    # the human lifts, and the AI's own account asking first (docs/SCREEN.md).
+    ("screen: the AI's hands click and type on the real screen; a stop holds until the human lifts it",
+     "chmod 644 /tmp/hands.py; python3 /tmp/hands.py",
+     r"moved True clicked True typed True line arrived True stopped True AI can't resume True human resumes True"
+     r" works again True AI needs an OK True|no-hyprland", 300),
     ("mail sink over TLS, trusted by this VM; the core set up to send to it",
      "cd /tmp && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"
      " -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout sink.key -out sink.crt 2>/dev/null"
@@ -369,6 +375,7 @@ def main() -> int:
         copy_in(con, VMCHECK / "smtp_sink.py", "/tmp/smtp_sink.py")
         copy_in(con, VMCHECK / "mail_and_agreements.py", "/tmp/vmcheck.py")
         copy_in(con, VMCHECK / "ai_account.py", "/tmp/aicheck.py")
+        copy_in(con, VMCHECK / "hands.py", "/tmp/hands.py")
         for name, cmd, expect, *limit in LATE_CHECKS:
             out = con.run(cmd, limit[0] if limit else 180)
             ok = re.search(expect, out, re.M) is not None
