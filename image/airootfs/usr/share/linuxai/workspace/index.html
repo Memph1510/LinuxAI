@@ -5,8 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LinuxAI Workspace</title>
 <style>
-/* The Workspace: the book. Left: what needs you, and the work. Middle: the page being worked on, live (you can
-   click, scroll and type in it). Right: the selected task's steps, and what's happening. One visual world: the
+/* The Workspace, chat-first. Middle: the conversation with the AI (what it says, what it did, the steps it asks you
+   about). Left: your files, as data. Right: what you're looking at together: a document, a page (live: you can click,
+   scroll and type in it), the work and its steps, what's happening, and which model does what. One visual world: the
    OS's own screen, dark only. Teal is the AI, amber is you. Offline: system fonts only. */
 :root {
   color-scheme: dark;
@@ -20,54 +21,101 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--fg); font: 14px/1.45 var(--sans); }
-button, input { font: inherit; color: inherit; }
+button, input, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--ai); outline-offset: 2px; }
 
-.app { height: 100%; display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; grid-template-areas: "left page right"; gap: 10px; padding: 10px; }
-.left { grid-area: left; } .page-panel { grid-area: page; } .right { grid-area: right; }
-.col { min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.app { height: 100%; display: grid; grid-template-columns: 260px minmax(0, 1fr) minmax(320px, 40%); grid-template-areas: "files talk side"; gap: 10px; padding: 10px; }
+.files { grid-area: files; } .talk { grid-area: talk; } .side { grid-area: side; }
 .panel { background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px; min-height: 0; display: flex; flex-direction: column; }
 .panel-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 10px 12px 6px; }
 .label { font: 600 10.5px/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--fg-faint); }
 .scroll { overflow: auto; min-height: 0; padding: 0 8px 10px; display: flex; flex-direction: column; gap: 8px; }
 .empty { color: var(--fg-faint); font-size: 13px; padding: 4px 6px 8px; }
-
-/* Needs you */
-.q { border: 1px solid var(--you); border-radius: 9px; padding: 10px; display: grid; gap: 6px; background: var(--you-soft); }
-.q-t { font-weight: 600; }
-.q-why { font-size: 12.5px; color: var(--fg-dim); }
-.q-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .btn { border: 1px solid var(--line); background: var(--panel-2); border-radius: 7px; padding: 5px 11px; }
 .btn.you { background: var(--you); border-color: var(--you); color: #2a1c02; font-weight: 600; }
 .btn.line-you { border-color: var(--you); background: transparent; }
-.q input { flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 9px; }
-
-/* Tasks */
-.task { text-align: left; background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 8px 9px; display: grid; gap: 3px; }
-.task:hover { background: var(--panel-2); }
-.task.on { background: var(--panel-2); border-color: var(--line); }
-.task-t { font-weight: 500; line-height: 1.3; }
+.btn.ai { border-color: var(--ai); background: transparent; color: var(--ai); }
+.field { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; }
 .meta { display: flex; gap: 8px; align-items: center; font: 11.5px var(--mono); color: var(--fg-dim); flex-wrap: wrap; }
 .pill { font: 600 10px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 3px 6px; border-radius: 4px; border: 1px solid currentColor; }
 .s-done { color: var(--ok); } .s-running, .s-pending, .s-needs_plan { color: var(--ai); } .s-waiting { color: var(--you); } .s-failed, .s-cancelled { color: var(--bad); }
 
-/* The page */
-.page-panel { flex: 1; }
-.strip { display: flex; gap: 6px; padding: 0 10px 8px; overflow-x: auto; }
+/* Your files */
+.find { display: flex; gap: 6px; padding: 0 10px 8px; }
+.find input { flex: 1; font-size: 13px; }
+.file { text-align: left; background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 7px 9px; display: grid; gap: 2px; }
+.file:hover { background: var(--panel-2); }
+.file.on { background: var(--panel-2); border-color: var(--line); }
+.file-n { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-a { font-size: 12px; color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.file .ai { color: var(--ai); font: 600 9.5px var(--mono); letter-spacing: .06em; }
+
+/* The conversation */
+.talk { min-width: 0; }
+.needs { padding: 0 10px; display: grid; gap: 8px; }
+.q { border: 1px solid var(--you); border-radius: 9px; padding: 10px; display: grid; gap: 6px; background: var(--you-soft); }
+.q-t { font-weight: 600; }
+.q-why { font-size: 12.5px; color: var(--fg-dim); white-space: pre-wrap; }
+.q-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.q-row .field { flex: 1; }
+.chat { flex: 1; padding: 6px 14px 14px; gap: 12px; }
+.msg { max-width: 760px; width: 100%; align-self: center; display: grid; gap: 4px; }
+.msg .who { font: 600 10px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-faint); }
+.msg.human .bubble { justify-self: end; background: var(--you-soft); border: 1px solid rgba(232,176,74,.35); border-radius: 12px 12px 3px 12px; padding: 8px 12px; white-space: pre-wrap; }
+.msg.human .who { justify-self: end; color: var(--you); }
+.msg.ai .who { color: var(--ai); }
+.msg.ai .bubble { white-space: pre-wrap; line-height: 1.55; }
+.bubble code { font: 12.5px var(--mono); background: var(--panel-2); border-radius: 4px; padding: 1px 4px; }
+.bubble pre { font: 12.5px/1.45 var(--mono); background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 7px; padding: 8px 10px; overflow-x: auto; margin: 4px 0; white-space: pre; }
+.work summary { cursor: pointer; font: 12px var(--mono); color: var(--fg-faint); list-style: none; }
+.work summary::-webkit-details-marker { display: none; }
+.work summary::before { content: "▸ "; }
+.work[open] summary::before { content: "▾ "; }
+.work pre { font: 12px/1.45 var(--mono); color: var(--fg-dim); background: var(--bg); border: 1px solid var(--line-soft); border-radius: 7px; padding: 8px 10px; max-height: 320px; overflow: auto; margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; }
+.card { border: 1px solid var(--you); border-radius: 9px; padding: 10px; display: grid; gap: 8px; background: var(--you-soft); }
+.card.done { border-color: var(--line); background: transparent; opacity: .8; }
+.card pre { font: 12px/1.45 var(--mono); background: var(--bg); border: 1px solid var(--line-soft); border-radius: 7px; padding: 8px 10px; max-height: 260px; overflow: auto; margin: 0; white-space: pre-wrap; word-break: break-word; }
+.card .decided { font-size: 12.5px; color: var(--fg-dim); }
+.composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line-soft); align-items: flex-end; }
+.composer textarea { flex: 1; resize: none; min-height: 40px; max-height: 180px; line-height: 1.4; }
+.state { font: 11.5px var(--mono); color: var(--fg-faint); padding: 0 12px 6px; min-height: 18px; }
+.state.busy { color: var(--ai); }
+
+/* What you're looking at together */
+.tabs { display: flex; gap: 2px; padding: 8px 8px 0; border-bottom: 1px solid var(--line-soft); overflow-x: auto; }
+.tab { border: 0; background: transparent; padding: 6px 10px 7px; font: 600 10.5px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-faint); border-bottom: 2px solid transparent; white-space: nowrap; }
+.tab.on { color: var(--fg); border-bottom-color: var(--ai); }
+.pane { display: none; flex: 1; min-height: 0; flex-direction: column; }
+.pane.on { display: flex; }
+.doc { padding: 10px 14px 14px; overflow: auto; flex: 1; display: grid; gap: 10px; align-content: start; }
+.doc h2 { font-size: 16px; margin: 0; word-break: break-all; }
+.doc .labels { display: grid; gap: 3px; font-size: 12.5px; color: var(--fg-dim); }
+.doc .labels b { font: 600 10.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--fg-faint); margin-right: 6px; }
+.doc img { max-width: 100%; border-radius: 8px; border: 1px solid var(--line); }
+.doc .text { background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 8px; padding: 12px 14px; font-size: 13.5px; line-height: 1.55; overflow-x: auto; }
+.doc .text h3 { font-size: 14.5px; margin: 10px 0 4px; } .doc .text h3:first-child { margin-top: 0; }
+.doc .text p { margin: 0 0 6px; white-space: pre-wrap; }
+.doc .text ul { margin: 0 0 6px; padding-left: 18px; }
+.doc .text table { border-collapse: collapse; font: 12.5px var(--mono); margin: 4px 0 8px; }
+.doc .text td { border: 1px solid var(--line); padding: 3px 7px; }
+.doc .text.mono { font: 12.5px/1.5 var(--mono); white-space: pre-wrap; }
+.strip { display: flex; gap: 6px; padding: 8px 10px; overflow-x: auto; }
 .chip { flex: none; max-width: 240px; display: inline-flex; gap: 6px; align-items: center; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; background: transparent; font-size: 12.5px; }
 .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip b { font: 600 9.5px var(--mono); letter-spacing: .06em; }
 .chip.ai b { color: var(--ai); } .chip.human b { color: var(--you); }
 .chip.on { background: var(--panel-2); border-color: var(--fg-faint); }
 .open { display: flex; gap: 6px; padding: 0 10px 8px; }
-.open input { flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; font-family: var(--mono); font-size: 12.5px; }
+.open input { flex: 1; font-family: var(--mono); font-size: 12.5px; }
 .view { position: relative; flex: 1; min-height: 0; margin: 0 10px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; overflow: hidden; display: grid; place-items: center; }
 .view img { max-width: 100%; max-height: 100%; display: block; cursor: default; user-select: none; -webkit-user-drag: none; }
 .view .none { color: #5b6876; text-align: center; padding: 20px; font-size: 14px; }
 .view:focus-within, .view:focus { outline: 2px solid var(--ai); }
-
-/* Steps and activity */
+.task { text-align: left; background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 8px 9px; display: grid; gap: 3px; }
+.task:hover { background: var(--panel-2); }
+.task.on { background: var(--panel-2); border-color: var(--line); }
+.task-t { font-weight: 500; line-height: 1.3; }
 .steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .steps ul { list-style: none; margin: 4px 0 0 14px; padding: 0; display: grid; gap: 4px; border-left: 1px solid var(--line); padding-left: 10px; }
 .step { display: grid; gap: 2px; padding: 6px 8px; border-radius: 7px; background: var(--panel-2); }
@@ -77,62 +125,66 @@ button { cursor: pointer; }
 .ev time { font: 11px var(--mono); color: var(--fg-faint); padding-top: 2px; }
 .ev.you { color: var(--you); }
 .demo { font: 11px var(--mono); color: var(--fg-faint); }
-.models { flex: none; max-height: 45%; }
-.models summary { cursor: pointer; list-style: none; }
-.models summary::-webkit-details-marker { display: none; }
-.models[open] { flex: 1.2; }
 .mrow { display: grid; gap: 3px; padding: 6px; border-radius: 7px; background: var(--panel-2); }
 .mrow b { font: 600 11px var(--mono); letter-spacing: .04em; color: var(--fg-dim); }
 .mrow input { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: 12.5px var(--mono); }
 .mrow .from { font-size: 11.5px; color: var(--fg-faint); }
 .mrow .from.you { color: var(--you); }
 
-/* Half a screen: the page beside one column holding what needs you, the work, and the steps. */
+/* Half a screen: the conversation beside what you're looking at; files fold in under it. */
 @media (max-width: 1100px) {
-  .app { grid-template-columns: 250px minmax(0, 1fr); grid-template-areas: "left page" "right page"; grid-template-rows: minmax(0, 1.3fr) minmax(0, 1fr); }
+  .app { grid-template-columns: minmax(0, 1fr) minmax(300px, 45%); grid-template-areas: "talk side" "talk files"; grid-template-rows: minmax(0, 1.6fr) minmax(0, 1fr); }
 }
-/* Narrow: one column. */
+/* Narrow: one column, the conversation first. */
 @media (max-width: 640px) {
-  .app { grid-template-columns: minmax(0, 1fr); grid-template-areas: "left" "page" "right"; grid-template-rows: auto; height: auto; }
-  .page-panel { min-height: 70vh; }
+  .app { grid-template-columns: minmax(0, 1fr); grid-template-areas: "talk" "side" "files"; grid-template-rows: auto; height: auto; }
+  .talk { min-height: 80vh; } .side { min-height: 70vh; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
 <div class="app">
-  <div class="col left">
-    <section class="panel" aria-label="Needs you">
-      <div class="panel-h"><span class="label">Needs you</span><span class="label" id="needCount"></span></div>
-      <div class="scroll" id="needs"></div>
-    </section>
-    <section class="panel" style="flex:1" aria-label="Work">
-      <div class="panel-h"><span class="label">Work</span><span class="demo" id="mode"></span></div>
-      <div class="scroll" id="tasks"></div>
-    </section>
-  </div>
-
-  <section class="panel page-panel" aria-label="The page being worked on">
-    <div class="panel-h"><span class="label" id="pageTitle">Pages</span><span class="label" id="pageWho"></span></div>
-    <div class="strip" id="strip"></div>
-    <form class="open" id="openForm"><input id="openUrl" type="url" placeholder="Open a page: https://…" aria-label="Open a page"><button class="btn">Open</button></form>
-    <div class="view" id="view" tabindex="0" aria-label="The page, live. Click, scroll and type here."><div class="none" id="none">The pages the AI is working on, and yours, appear here.<br>You can click, scroll and type in them.</div><img id="frame" alt="" hidden></div>
+  <section class="panel files" aria-label="Your files">
+    <div class="panel-h"><span class="label">Your files</span><span class="demo" id="mode"></span></div>
+    <form class="find" id="findForm"><input class="field" id="findQ" type="search" placeholder="Find: truck, invoice, march…" aria-label="Find your files"></form>
+    <div class="scroll" id="files"><div class="empty">Loading your files…</div></div>
   </section>
 
-  <div class="col right">
-    <section class="panel" style="flex:1.2" aria-label="Steps">
+  <section class="panel talk" aria-label="The conversation">
+    <div class="panel-h"><span class="label">LinuxAI</span><span class="label" id="needCount"></span></div>
+    <div class="needs" id="needs"></div>
+    <div class="scroll chat" id="chat" aria-live="polite"></div>
+    <div class="state" id="talkState"></div>
+    <form class="composer" id="composer">
+      <textarea class="field" id="input" rows="1" placeholder="Tell LinuxAI what you want" aria-label="Tell LinuxAI what you want"></textarea>
+      <button class="btn" type="button" id="stop" hidden>Stop</button>
+      <button class="btn ai" id="send">Send</button>
+    </form>
+  </section>
+
+  <section class="panel side" aria-label="What you're looking at">
+    <div class="tabs" role="tablist">
+      <button class="tab on" data-tab="doc" role="tab">Document</button>
+      <button class="tab" data-tab="page" role="tab">Page</button>
+      <button class="tab" data-tab="work" role="tab">Work</button>
+      <button class="tab" data-tab="activity" role="tab">Happening</button>
+      <button class="tab" data-tab="models" role="tab">Models</button>
+    </div>
+    <div class="pane on" id="pane-doc"><div class="doc" id="doc"><div class="empty">Pick one of your files to see it here as the AI sees it: its words, its tracks, what's in it, and its labels.</div></div></div>
+    <div class="pane" id="pane-page">
+      <div class="strip" id="strip"></div>
+      <form class="open" id="openForm"><input class="field" id="openUrl" type="url" placeholder="Open a page: https://…" aria-label="Open a page"><button class="btn">Open</button></form>
+      <div class="view" id="view" tabindex="0" aria-label="The page, live. Click, scroll and type here."><div class="none" id="none">The pages the AI is working on, and yours, appear here.<br>You can click, scroll and type in them.</div><img id="frame" alt="" hidden></div>
+    </div>
+    <div class="pane" id="pane-work">
+      <div class="scroll" id="tasks" style="flex:1; padding-top:8px"></div>
       <div class="panel-h"><span class="label" id="stepsTitle">Steps</span></div>
-      <div class="scroll" id="steps"><div class="empty">Pick a piece of work to see its steps.</div></div>
-    </section>
-    <section class="panel" style="flex:1" aria-label="Activity">
-      <div class="panel-h"><span class="label">What's happening</span></div>
-      <div class="scroll" id="activity"></div>
-    </section>
-    <details class="panel models" aria-label="Which model does what">
-      <summary class="panel-h"><span class="label">Which model does what</span><span class="label" id="modelsNote"></span></summary>
-      <div class="scroll" id="models"></div>
-    </details>
-  </div>
+      <div class="scroll" id="steps" style="flex:1.2"><div class="empty">Pick a piece of work to see its steps.</div></div>
+    </div>
+    <div class="pane" id="pane-activity"><div class="scroll" id="activity" style="padding-top:8px"></div></div>
+    <div class="pane" id="pane-models"><div class="panel-h"><span class="label">Which model does what</span><span class="label" id="modelsNote"></span></div><div class="scroll" id="models"></div></div>
+  </section>
 </div>
 
 <script>
@@ -142,7 +194,7 @@ let seq = 0;
 const pending = {};
 window.linuxaiReply = (id, r) => { const f = pending[id]; if (f) { delete pending[id]; f(r); } };
 function ask(op, extra = {}) {
-  if (!live) return Promise.resolve(DEMO[op === "core" ? extra.request.op : op] || { ok: false });
+  if (!live) return Promise.resolve(demo(op, extra));
   return new Promise((res) => {
     const id = ++seq;
     pending[id] = res;
@@ -151,27 +203,116 @@ function ask(op, extra = {}) {
   });
 }
 const core = (request) => ask("core", { request });
+const talk = (request) => ask("talk", { request });
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const hhmm = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
 const statusWord = { done: "done", running: "running", pending: "next", needs_plan: "planning", waiting: "needs you", failed: "failed", cancelled: "cancelled" };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-let state = { questions: [], tasks: [], selected: null, pages: [], watching: null, meta: null, events: [] };
+let state = { questions: [], tasks: [], selected: null, pages: [], watching: null, meta: null, events: [],
+  talk: { rev: 0, entries: new Map(), busy: false, up: null }, file: null };
 
-// ---- what needs you ----
+// ---- side tabs ----
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === name));
+  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === `pane-${name}`));
+}
+
+// ---- the conversation ----
+// The AI's words: plain text, with `code`, **bold** and ``` blocks. Everything is escaped first.
+function prose(t) {
+  return esc(t).replace(/```[a-z0-9_-]*\n?([\s\S]*?)```/gi, (_, c) => `<pre>${c.replace(/\n$/, "")}</pre>`)
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+}
+function firstLine(t) { const l = String(t).trim().split("\n").find((x) => x.trim()) || ""; return l.length > 90 ? l.slice(0, 90) + "…" : l; }
+function entryHtml(e) {
+  if (e.role === "human") return `<div class="msg human"><span class="who">You</span><div class="bubble">${esc(e.text)}</div></div>`;
+  if (e.role === "ai") return `<div class="msg ai"><span class="who">LinuxAI</span><div class="bubble">${prose(e.text.trim())}</div></div>`;
+  if (e.role === "work") {
+    const open = $(`w${e.id}`) && $(`w${e.id}`).open ? "open" : "";
+    return `<div class="msg"><details class="work" id="w${e.id}" ${open}><summary>${esc(firstLine(e.text))}</summary><pre>${esc(e.text.trim())}</pre></details></div>`;
+  }
+  if (e.role === "confirm") {
+    const done = !!e.decided;
+    return `<div class="msg"><div class="card ${done ? "done" : ""}"><div class="q-t">Go ahead with this ${esc(e.kind)}?</div>
+      ${e.text ? `<pre>${esc(e.text)}</pre>` : ""}
+      ${done ? `<div class="decided">You ${esc(e.decided)}</div>` : `
+      ${e.editable != null ? `<input class="field" data-edit="${e.id}" value="${esc(e.editable)}" aria-label="The command, to edit before it runs">` : ""}
+      <div class="q-row"><button class="btn you" data-decide="${e.id}" data-action="run">Go ahead</button>
+        <button class="btn line-you" data-decide="${e.id}" data-action="skip">Skip</button>
+        ${e.prefix ? `<button class="btn" data-decide="${e.id}" data-action="always" title="Run commands starting with this without asking">Always allow ${esc(e.prefix)}</button>` : ""}</div>
+      <div class="q-why">Or type below to tell it what to do instead.</div>`}</div></div>`;
+  }
+  if (e.role === "question") {
+    const done = !!e.answered;
+    return `<div class="msg"><div class="card ${done ? "done" : ""}"><div class="q-t">${esc(e.text)}</div>
+      ${done ? `<div class="decided">You answered: ${esc(e.answered)}</div>` : (e.options || []).length ? `<div class="q-row">${e.options.map((o, j) =>
+        `<button class="btn ${j === 0 ? "you" : "line-you"}" data-decide="${e.id}" data-action="answer" data-text="${esc(o)}">${esc(o)}</button>`).join("")}</div>
+        <div class="q-why">Or type your answer below.</div>` : `<div class="q-why">Type your answer below.</div>`}</div></div>`;
+  }
+  return "";
+}
+function renderTalk() {
+  const chat = $("chat");
+  const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 60;
+  const list = [...state.talk.entries.values()].sort((a, b) => a.id - b.id);
+  chat.innerHTML = list.length ? list.map(entryHtml).join("") : `<div class="msg"><div class="empty">${state.talk.up === false
+    ? "The conversation isn't running yet. It starts with your session; if it doesn't, run <code>systemctl --user restart linuxai-conversation</code> in a terminal."
+    : "Ask for anything: “find the photo of the red truck”, “turn my March notes into a Word document”, “what did the shop say about the brakes?”. What it does shows here, and it asks you before anything that matters."}</div></div>`;
+  if (atBottom) chat.scrollTop = chat.scrollHeight;
+  const busy = state.talk.busy, waitingOnYou = list.some((e) => (e.role === "confirm" && !e.decided) || (e.role === "question" && !e.answered));
+  $("stop").hidden = !busy;
+  $("talkState").className = "state" + (busy ? " busy" : "");
+  $("talkState").textContent = state.talk.up === false ? "not connected to the conversation" : waitingOnYou ? "waiting on you" : busy ? "working…" : "";
+  $("input").placeholder = waitingOnYou ? "Your answer, or what to do instead" : "Tell LinuxAI what you want";
+}
+async function followTalk() {
+  for (;;) {
+    const r = await talk({ op: "history", since: state.talk.rev, wait: 8 });
+    if (!r.ok) {
+      if (state.talk.up !== false) { state.talk.up = false; renderTalk(); }
+      await sleep(3000);
+      continue;
+    }
+    if (r.rev < state.talk.rev) state.talk.entries.clear();  // the conversation restarted
+    state.talk.up = true;
+    for (const e of r.entries || []) state.talk.entries.set(e.id, e);
+    for (const id of [...state.talk.entries.keys()]) if (id < (r.first || 0)) state.talk.entries.delete(id);
+    state.talk.rev = r.rev;
+    state.talk.busy = !!r.busy;
+    renderTalk();
+    if (!live) return;  // example data: one look
+  }
+}
+async function send(text) {
+  text = text.trim();
+  if (!text) return;
+  $("input").value = "";
+  grow();
+  const r = await talk({ op: "say", text });
+  if (!r.ok) $("talkState").textContent = r.error || "not sent";
+}
+async function decide(id, action, text = "") {
+  const r = await talk({ op: "decide", id, action, text });
+  if (!r.ok) $("talkState").textContent = r.error || "not sent";
+}
+function grow() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 180) + "px"; }
+
+// ---- what needs you (from work running behind the scenes) ----
 async function loadQuestions() {
   const r = await core({ op: "waiting" });
   state.questions = (r.plans || []).filter((p) => p.wait && p.wait.question);
   const n = state.questions.length;
-  $("needCount").textContent = n ? `${n} waiting` : "";
-  $("needs").innerHTML = n ? state.questions.map((q, i) => {
+  $("needCount").textContent = n ? `${n} waiting on you` : "";
+  $("needs").innerHTML = state.questions.map((q, i) => {
     const w = q.wait, opts = w.opts && w.opts.length ? w.opts : null;
     return `<div class="q"><div class="q-t">${esc(w.question)}</div>
       ${w.why ? `<div class="q-why">Why I'm unsure: ${esc(w.why)}</div>` : ""}${w.lean ? `<div class="q-why">I'd lean: ${esc(w.lean)}</div>` : ""}
       <div class="q-row">${opts ? opts.map((o, j) => `<button class="btn ${j === 0 ? "you" : "line-you"}" data-answer="${i}" data-text="${esc(o)}">${esc(o)}</button>`).join("")
-        : `<input data-free="${i}" placeholder="Your answer" aria-label="Your answer"><button class="btn you" data-send="${i}">Send</button>`}</div></div>`;
-  }).join("") : `<div class="empty">Nothing needs you right now.</div>`;
+        : `<input class="field" data-free="${i}" placeholder="Your answer" aria-label="Your answer"><button class="btn you" data-send="${i}">Send</button>`}</div></div>`;
+  }).join("");
 }
 async function answer(i, text) {
   const q = state.questions[i];
@@ -181,9 +322,64 @@ async function answer(i, text) {
   loadQuestions();
 }
 
+// ---- your files, and one of them open as data ----
+async function loadFiles(query = "") {
+  const r = await talk({ op: "files", query });
+  if (!r.ok) { $("files").innerHTML = `<div class="empty">${esc(r.error || "Your files aren't available yet.")}</div>`; return; }
+  const list = r.files || [];
+  $("files").innerHTML = list.length ? list.map((f) => {
+    const name = f.path.split("/").pop(), lab = f.labels || {};
+    return `<button class="file ${state.file === f.path ? "on" : ""}" data-file="${esc(f.path)}" title="${esc(f.path)}">
+      <span class="file-n">${esc(name)}</span>${lab.about ? `<span class="file-a">${esc(lab.about)}</span>` : ""}
+      <span class="meta"><span>${esc(f.modified || "")}</span>${lab.made_by === "ai" ? `<span class="ai">BY THE AI</span>` : ""}${lab.tags ? `<span>${esc(lab.tags)}</span>` : ""}</span></button>`;
+  }).join("") : `<div class="empty">${query ? "Nothing matches. Try other words, or ask the AI." : "No files yet."}</div>`;
+}
+// A document's text as the AI reads it: # headings, - items, and rows split by tabs become a table.
+function docText(t) {
+  const out = [];
+  let rows = [], items = [];
+  const flush = () => {
+    if (rows.length) { out.push(`<table>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</table>`); rows = []; }
+    if (items.length) { out.push(`<ul>${items.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>`); items = []; }
+  };
+  for (const l of String(t).split("\n")) {
+    if (l.includes("\t")) { if (items.length) flush(); rows.push(l.split("\t")); continue; }
+    if (/^\s*[-•]\s+/.test(l)) { if (rows.length) flush(); items.push(l.replace(/^\s*[-•]\s+/, "")); continue; }
+    flush();
+    const h = l.match(/^#+\s+(.*)/);
+    if (h) out.push(`<h3>${esc(h[1])}</h3>`);
+    else if (l.trim()) out.push(`<p>${esc(l)}</p>`);
+  }
+  flush();
+  return out.join("");
+}
+async function openFile(path) {
+  state.file = path;
+  showTab("doc");
+  $("doc").innerHTML = `<div class="empty">Opening…</div>`;
+  document.querySelectorAll(".file").forEach((b) => b.classList.toggle("on", b.dataset.file === path));
+  const r = await talk({ op: "open", path });
+  if (!r.ok) { $("doc").innerHTML = `<div class="empty">${esc(r.error || "Couldn't open it.")}</div>`; return; }
+  const lab = r.labels || {};
+  const labels = [["about", "About"], ["seen", "What's in it"], ["tags", "Tags"], ["made_by", "Made by"], ["why", "Why"], ["source", "From"], ["looked", "Looked at"]]
+    .filter(([k]) => lab[k]).map(([k, n]) => `<div><b>${n}</b>${esc(k === "made_by" && lab[k] === "ai" ? "the AI" : lab[k])}</div>`).join("");
+  const kind = { document: "document", text: "text", photo: "photo", video: "video", audio: "recording", other: "file" }[r.kind] || "file";
+  $("doc").innerHTML = `<h2>${esc(r.name)}</h2>
+    <div class="meta"><span class="pill s-running">${kind}</span><span>${esc(r.path)}</span></div>
+    ${labels ? `<div class="labels">${labels}</div>` : ""}
+    ${r.picture ? `<img alt="" src="data:image/jpeg;base64,${r.picture}">` : ""}
+    ${r.tracks ? `<div class="labels"><div><b>Tracks</b></div><div class="text mono">${esc(r.tracks)}</div></div>` : ""}
+    ${r.kind === "video" || r.kind === "audio" ? `<div class="labels"><div><b>Transcript</b></div>${r.transcript ? `<div class="text mono">${esc(r.transcript)}</div>` : `<div>None kept yet. Ask the AI to transcribe it.</div>`}</div>` : ""}
+    ${r.kind === "document" && r.text ? `<div class="text">${docText(r.text)}</div>` : ""}
+    ${r.kind === "text" && r.text ? `<div class="text mono">${esc(r.text)}</div>` : ""}
+    ${r.kind === "photo" && !lab.seen ? `<div class="empty">Not looked at yet. It's looked at once when saved in Pictures, or ask the AI.</div>` : ""}
+    ${r.error ? `<div class="empty">${esc(r.error)}</div>` : ""}
+    <div class="q-row"><button class="btn ai" data-about="${esc(r.path)}">Ask about this file</button></div>`;
+}
+
 // ---- which model does what (yours to set) ----
 const jobName = { thinking: "Thinking with you", thinking_effort: "How hard it thinks", background: "Working behind the scenes",
-  reading_email: "Reading email", pictures: "Pictures (in order)", speech_to_text: "Your voice to text", speaking: "Its voice" };
+  reading_email: "Reading email", pictures: "Pictures (in order)", looking_at_files: "Looking at photos and video", speech_to_text: "Your voice to text", speaking: "Its voice" };
 async function loadModels() {
   const r = await core({ op: "models" });
   $("models").innerHTML = (r.jobs || []).map((j) => `<label class="mrow"><b>${esc(jobName[j.job] || j.job)}</b>
@@ -196,7 +392,7 @@ async function setModel(input) {
   if (r.ok) { addActivity({ kind: "you.answered", ts: Date.now() / 1000, data: { text: `${jobName[input.dataset.job]}: ${r.uses}` } }); loadModels(); }
 }
 
-// ---- the work ----
+// ---- the work running behind the scenes ----
 async function loadTasks() {
   const r = await core({ op: "tasks", limit: 30 });
   state.tasks = r.tasks || [];
@@ -204,7 +400,7 @@ async function loadTasks() {
     <button class="task ${t.id === state.selected ? "on" : ""}" data-task="${esc(t.id)}">
       <span class="task-t">${esc(t.title)}</span>
       <span class="meta"><span class="pill s-${esc(t.status)}">${esc(statusWord[t.status] || t.status)}</span><span>${esc(t.category || "")}</span></span>
-    </button>`).join("") : `<div class="empty">No work yet. Tell LinuxAI what you want.</div>`;
+    </button>`).join("") : `<div class="empty">No work running behind the scenes.</div>`;
   if (state.selected) loadSteps(state.selected);
 }
 async function loadSteps(id) {
@@ -234,17 +430,15 @@ async function loadPages() {
   if (state.watching && !state.pages.some((p) => p.tab === state.watching)) unwatch();
 }
 async function watch(tab) {
+  showTab("page");
   const v = $("view");
-  const r = await ask("watch", { tab, width: Math.round(v.clientWidth), height: Math.round(v.clientHeight) });
+  const r = await ask("watch", { tab, width: Math.round(v.clientWidth) || 800, height: Math.round(v.clientHeight) || 600 });
   if (!r.ok) return;
   state.watching = tab;
-  const p = state.pages.find((x) => x.tab === tab);
-  $("pageTitle").textContent = p ? (p.title || p.url) : "Page";
-  $("pageWho").textContent = p ? (p.owner === "ai" ? "the AI's page" : "your page") : "";
   loadPages();
   v.focus();
 }
-function unwatch() { state.watching = null; $("frame").hidden = true; $("none").hidden = false; $("pageTitle").textContent = "Pages"; $("pageWho").textContent = ""; }
+function unwatch() { state.watching = null; $("frame").hidden = true; $("none").hidden = false; }
 window.linuxaiFrame = (tab, data, meta) => {
   if (tab !== state.watching) return;
   state.meta = meta;
@@ -275,6 +469,7 @@ const words = {
   "browser.handoff": (d) => `Handed you a page: ${d.note || d.title || ""}`, "browser.showing": (d) => `Showing you: ${d.note || d.url || ""}`,
   "voice.heard": (d) => `You said: ${d.text || ""}`, "power.unplugged": () => "Unplugged: saving power", "power.plugged": () => "Plugged in",
   "service.failed": (d) => `A service failed: ${d.unit || ""}`, "mail.failed": (d) => `An email couldn't be read: ${d.error || ""}`, "you.answered": (d) => `You answered: ${d.text || ""}`, "models.changed": (d) => `Model for ${d.job}: ${d.now}`,
+  "file.changed": (d) => `Changed: ${d.path || ""}`, "file.understood": (d) => `Looked at: ${d.path || ""}${d.about ? ` (${d.about})` : ""}`,
 };
 function addActivity(ev) {
   const f = words[ev.kind];
@@ -283,7 +478,7 @@ function addActivity(ev) {
   const key = (ev.data && ev.data.folds) || ev.id;
   state.events = state.events.filter((e) => e.key === undefined || e.key !== key);
   state.events.unshift({ key, ts: ev.ts, text: f(ev.data || {}), you: ev.kind.startsWith("you.") || ev.kind === "voice.heard" });
-  state.events = state.events.slice(0, 40);
+  state.events = state.events.slice(0, 60);
   $("activity").innerHTML = state.events.map((e) => `<div class="ev ${e.you ? "you" : ""}"><time>${hhmm(e.ts)}</time><span>${esc(e.text)}</span></div>`).join("");
 }
 window.linuxaiEvent = (ev) => {
@@ -291,13 +486,28 @@ window.linuxaiEvent = (ev) => {
   const k = ev.kind || "";
   if (k.startsWith("plan.")) loadQuestions();
   if (k.startsWith("task.")) loadTasks();
+  if (k === "file.changed" || k === "file.understood") {
+    if (!$("findQ").value.trim()) loadFiles();
+    if (ev.data && ev.data.path === state.file) openFile(state.file);
+  }
   // The AI showing you a page, or handing one over for you to act on: it opens here.
   if ((k === "browser.showing" || k === "browser.handoff") && ev.data && ev.data.tab) { loadPages().then(() => watch(ev.data.tab)); }
   else if (k.startsWith("browser.")) loadPages();
 };
 
-// ---- clicks ----
+// ---- clicks and keys ----
 document.addEventListener("click", (e) => {
+  const tab = e.target.closest("[data-tab]");
+  if (tab) return showTab(tab.dataset.tab);
+  const d = e.target.closest("[data-decide]");
+  if (d) {
+    const id = +d.dataset.decide, edit = document.querySelector(`[data-edit="${id}"]`);
+    return decide(id, d.dataset.action, d.dataset.text ?? (d.dataset.action === "run" && edit ? edit.value : ""));
+  }
+  const f = e.target.closest("[data-file]");
+  if (f) return openFile(f.dataset.file);
+  const ab = e.target.closest("[data-about]");
+  if (ab) { $("input").value = `About ${ab.dataset.about}: `; grow(); $("input").focus(); return; }
   const a = e.target.closest("[data-answer]");
   if (a) return answer(+a.dataset.answer, a.dataset.text);
   const s = e.target.closest("[data-send]");
@@ -313,6 +523,13 @@ document.addEventListener("keydown", (e) => {
   const f = e.target.closest && e.target.closest("[data-free]");
   if (f && e.key === "Enter") answer(+f.dataset.free, f.value);
 });
+$("composer").addEventListener("submit", (e) => { e.preventDefault(); send($("input").value); });
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send($("input").value); } });
+$("input").addEventListener("input", grow);
+$("stop").addEventListener("click", () => talk({ op: "stop" }));
+let findTimer;
+$("findQ").addEventListener("input", () => { clearTimeout(findTimer); findTimer = setTimeout(() => loadFiles($("findQ").value), 300); });
+$("findForm").addEventListener("submit", (e) => { e.preventDefault(); loadFiles($("findQ").value); });
 $("openForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   let url = $("openUrl").value.trim();
@@ -324,41 +541,57 @@ $("openForm").addEventListener("submit", async (e) => {
 
 // ---- example data, when the page is opened on its own ----
 const DEMO = {
-  waiting: { ok: true, plans: [
-    { plan_id: "p1", wait: { question: "Book the test drive Saturday 10am?", opts: ["Book it", "Not now"], why: "It's a $38,000 decision and you haven't driven it yet.", lean: "Book it" } },
-    { plan_id: "p2", wait: { question: "Which dealer should I ask for the out-the-door price?", why: "You know them better than I do." } }] },
-  tasks: { ok: true, tasks: [
-    { id: "t1", title: "Choosing a family SUV that tows the camper", status: "waiting", category: "personal/car" },
-    { id: "t2", title: "Negotiating a Dallas → Atlanta load", status: "running", category: "freight/negotiate" },
-    { id: "t3", title: "Verizon bill is higher than usual", status: "done", category: "bills" }] },
-  task: { ok: true, tree: { title: "Choosing a family SUV that tows the camper", kind: "work", status: "waiting", children: [
-    { title: "Find SUVs under $40k that tow 3,800 lb", kind: "work", status: "done", result: "2 fit: Ridgeway LX, Summit Trail" },
-    { title: "Compare towing, mileage and price", kind: "work", status: "done", result: "Only the Summit Trail tows the camper with margin",
-      evidence: { checked: ["towing ratings on both makers' spec sheets"], not_checked: ["your camper's loaded weight (I used the listing's 3,800 lb)"], confidence: 0.85 } },
-    { title: "Decide on a test drive", kind: "decision", status: "waiting" },
-    { title: "Book the test drive", kind: "work", status: "pending" }] } },
-  models: { ok: true, jobs: [
-    { job: "thinking", uses: "claude-opus-5-5", from: "default", what: "the AI you talk with" },
-    { job: "thinking_effort", uses: "high", from: "default", what: "how hard it thinks" },
-    { job: "background", uses: "claude-sonnet-5-5", from: "your choice", what: "the AI working behind the scenes" },
-    { job: "reading_email", uses: "claude-opus-5-5", from: "same as thinking", what: "turning each email into claims" },
-    { job: "pictures", uses: "local_gpu,paid,local_cpu", from: "default", what: "making pictures, in order of preference" },
-    { job: "speech_to_text", uses: "~/.local/share/linuxai/models/ggml-base.en.bin", from: "default", what: "your voice to text" },
-    { job: "speaking", uses: "espeak-ng", from: "default", what: "the AI's voice" }] },
-  pages: { ok: true, pages: [{ tab: "a", owner: "ai", title: "Compare SUVs", url: "https://drivelist.example/compare" }, { tab: "b", owner: "human", title: "Lone Star Motors", url: "https://lonestarmotors.example" }] },
+  core: {
+    waiting: { ok: true, plans: [
+      { plan_id: "p1", wait: { question: "Book the test drive Saturday 10am?", opts: ["Book it", "Not now"], why: "It's a $38,000 decision and you haven't driven it yet.", lean: "Book it" } }] },
+    tasks: { ok: true, tasks: [
+      { id: "t1", title: "Choosing a family SUV that tows the camper", status: "waiting", category: "personal/car" },
+      { id: "t2", title: "Negotiating a Dallas → Atlanta load", status: "running", category: "freight/negotiate" }] },
+    task: { ok: true, tree: { title: "Choosing a family SUV that tows the camper", kind: "work", status: "waiting", children: [
+      { title: "Find SUVs under $40k that tow 3,800 lb", kind: "work", status: "done", result: "2 fit: Ridgeway LX, Summit Trail" },
+      { title: "Decide on a test drive", kind: "decision", status: "waiting" }] } },
+    models: { ok: true, jobs: [
+      { job: "thinking", uses: "claude-opus-5-5", from: "default", what: "the AI you talk with" },
+      { job: "background", uses: "claude-sonnet-5-5", from: "your choice", what: "the AI working behind the scenes" },
+      { job: "looking_at_files", uses: "claude-haiku-5-5", from: "default", what: "the one look at each photo, video or recording when it's saved" }] },
+  },
+  pages: { ok: true, pages: [{ tab: "a", owner: "ai", title: "Compare SUVs", url: "https://drivelist.example/compare" }] },
+  talk: {
+    history: { ok: true, rev: 6, busy: true, first: 1, entries: [
+      { id: 1, rev: 1, role: "human", text: "find the photo of the red truck at the fuel stop and put it in the March expense report" },
+      { id: 2, rev: 2, role: "work", text: "files find: red truck fuel\n  ~/Pictures/IMG_2041.jpg  about: A red truck at a fuel island at night\n  ~/Documents/March expenses.docx  made by the AI" },
+      { id: 3, rev: 3, role: "ai", text: "Found it: **IMG_2041.jpg**, a red truck at a fuel island (looked at when you saved it on March 14). I'll add it under Fuel in `March expenses.docx`." },
+      { id: 4, rev: 4, role: "work", text: "→ write ~/Documents/March expenses.docx\n  + Fuel, Mar 14: $612.40 (photo: IMG_2041.jpg)" },
+      { id: 5, rev: 6, role: "confirm", kind: "write", text: "→ write ~/Documents/March expenses.docx\n  + Fuel, Mar 14: $612.40 (photo: IMG_2041.jpg)", editable: null, prefix: "", decided: "" }] },
+    files: { ok: true, files: [
+      { path: "/home/you/Documents/March expenses.docx", modified: "2026-12-17 09:12", labels: { about: "Truck expenses for March, by category", made_by: "ai" } },
+      { path: "/home/you/Pictures/IMG_2041.jpg", modified: "2026-03-14 21:40", labels: { about: "A red truck at a fuel island at night", tags: "truck, fuel, night" } },
+      { path: "/home/you/Videos/brake check.mp4", modified: "2026-12-02 07:05", labels: { about: "Walk-around brake check, driver side", tags: "truck, brakes" } }] },
+    open: { ok: true, kind: "document", name: "March expenses.docx", path: "/home/you/Documents/March expenses.docx",
+      labels: { about: "Truck expenses for March, by category", made_by: "ai", why: "You asked for March's expenses as a Word document" },
+      text: "# March expenses\n# Fuel\nDate\tWhere\tAmount\nMar 3\tFuel stop, I-40\t$588.10\nMar 14\tFuel stop, I-81\t$612.40\n# Repairs\n- Brake chamber, driver side: $214.00" },
+  },
 };
+function demo(op, extra) {
+  if (op === "core") return DEMO.core[extra.request.op] || { ok: false };
+  if (op === "talk") return DEMO.talk[extra.request.op] || { ok: false };
+  return DEMO[op] || { ok: false };
+}
 
 (async function start() {
-  $("mode").textContent = live ? "" : "example data (not connected)";
-  await Promise.all([loadQuestions(), loadTasks(), loadPages(), loadModels()]);
+  $("mode").textContent = live ? "" : "example data";
+  followTalk();
+  await Promise.all([loadQuestions(), loadFiles(), loadTasks(), loadPages(), loadModels()]);
   if (!live) {
-    state.selected = "t1"; loadTasks();
-    [["Showing you: the two SUVs", 1795060200], ["You said: is this one a good deal", 1795060150], ["New work: Choosing a family SUV", 1795059000]]
+    openFile("/home/you/Documents/March expenses.docx");
+    [["Looked at: IMG_2041.jpg (a red truck at a fuel island)", 1795060200], ["New work: Choosing a family SUV", 1795059000]]
       .forEach(([text, ts]) => state.events.push({ text, ts }));
     $("activity").innerHTML = state.events.map((e) => `<div class="ev"><time>${hhmm(e.ts)}</time><span>${esc(e.text)}</span></div>`).join("");
+    return;
   }
   setInterval(loadPages, 15000);
   setInterval(loadQuestions, 30000);
+  setInterval(() => { if (!$("findQ").value.trim()) loadFiles(); }, 60000);
 })();
 </script>
 </body>
