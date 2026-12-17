@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- Nothing here reaches the network: the page talks to the OS only through its private channel, and every frame
+     inside it (an artifact's box) inherits this, so a frame can't send anything out or send itself to a web address.
+     The browser organ also keeps the whole tab off the network (core/src/workspace.rs). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LinuxAI Workspace</title>
 <style>

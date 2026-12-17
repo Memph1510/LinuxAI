@@ -325,7 +325,9 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
-    const WS: &str = r#"<!doctype html><title>Workspace</title><script>
+    // The Workspace page's own policy (image/airootfs/usr/share/linuxai/workspace/index.html), so this stand-in is
+    // kept off the network the same two ways.
+    const WS: &str = r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'"><title>Workspace</title><script>
       window.__r = {}; window.__frames = 0; window.__events = [];
       window.linuxaiReply = (id, r) => { window.__r[id] = r; };
       window.linuxaiFrame = (tab, data, meta) => { window.__frames++; window.__meta = meta; };
@@ -375,6 +377,11 @@ mod tests {
 
     #[test]
     fn the_workspace_stays_off_the_network() {
+        // The page itself says so (and the stand-in in the Chromium test says the same).
+        let page = include_str!("../../image/airootfs/usr/share/linuxai/workspace/index.html");
+        let policy = WS.split("<title>").next().unwrap();
+        assert!(page.contains(policy.trim_start_matches("<!doctype html>")), "the stand-in has the page's own policy");
+        assert!(policy.contains("connect-src 'none'") && policy.contains("frame-src data: blob:"), "{policy}");
         for ok in ["file:///usr/share/linuxai/workspace/index.html", "data:image/png;base64,AA", "blob:null/1", "about:srcdoc"] {
             assert!(local_only(ok), "{ok}");
         }
@@ -445,7 +452,8 @@ mod tests {
             let n = c.read(&mut buf).unwrap_or(0);
             reached.push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("(connected, sent nothing)").to_string());
         }
-        assert!(reached.is_empty(), "nothing in the Workspace reached the network: {reached:?}");
+        let inner = organ.workspace.lk().as_ref().map(|w| w.inner.lk().len());
+        assert!(reached.is_empty(), "nothing in the Workspace reached the network: {reached:?} (frames on their own: {inner:?})");
         b.eval(&ws, r#"linuxai(JSON.stringify({id: 23, op: "pages"}))"#).unwrap();
         assert_eq!(wait_for(&b, &ws, "window.__r[23]")["ok"], true, "the Workspace still works");
 
