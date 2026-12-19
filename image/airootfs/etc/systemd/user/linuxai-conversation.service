@@ -1,0 +1,13 @@
+[Unit]
+Description=LinuxAI conversation (the AI you talk with, in the Workspace beside your files)
+# Not for root: an admin logging in on a console gets no LinuxAI services.
+ConditionUser=!root
+
+[Service]
+EnvironmentFile=-%h/.config/linuxai/env
+ExecStart=/usr/local/bin/cortex converse
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

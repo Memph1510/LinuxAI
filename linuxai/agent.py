@@ -357,13 +357,13 @@ class Agent:
                 if kind == "thinking":
                     ui.out(ui.dim("\n  · "), end="")
                 elif kind == "text" and mode != "text":
-                    ui.out("\n", end="")
+                    ui.say("\n")
                 mode = kind
             elif event.type == "content_block_delta":
                 if event.delta.type == "thinking_delta":
                     ui.out(ui.dim(event.delta.thinking.replace("\n", "\n    ")), end="")
                 elif event.delta.type == "text_delta":
-                    ui.out(event.delta.text, end="")
+                    ui.say(event.delta.text)
         ui.out()
 
     # ---- the loop -----------------------------------------------------------------------------

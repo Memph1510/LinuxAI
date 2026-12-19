@@ -547,6 +547,9 @@ def main(argv: list[str] | None = None) -> None:
     elif words == ["look-watch"]:
         from .media import watch
         watch()
+    elif words == ["converse"]:
+        from .talk import converse
+        converse(config)
     elif words == ["install-service"]:
         install_service()
     elif words == ["solutions"]:
