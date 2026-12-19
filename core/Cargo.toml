@@ -18,6 +18,10 @@ chrono-tz = "0.10"
 ego-tree = "0.11.1"
 sha2 = "0.11.1"
 libc = "0.2"
+# The AI's hands on the screen: virtual mouse and keyboard (pure Rust, no libwayland).
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 
 [profile.release]
 opt-level = 3
