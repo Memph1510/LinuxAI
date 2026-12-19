@@ -41,20 +41,24 @@ mouse and keyboard like you would (`core/src/hands.rs`):
   keyboard (`zwp_virtual_keyboard_v1`) with a keymap made for exactly the keys needed, so any character types
   whatever your own layout. Each key sits where a US keyboard has that key (Enter on Enter, e on e), and other
   characters sit on plain character keys, never on Escape or a modifier: Hyprland reads its key bindings by
-  position, so the AI's typing can't set off your Esc stop or a shortcut. Focus is checked again every 16 keys;
-  if it moved, typing stops there.
+  position, so the AI's typing can't set off your Esc stop or a shortcut. The AI's own Escape sits on a key no
+  keyboard here has and nothing binds (F24's place): the app still gets Escape, but your stop key never hears it.
+  Focus is checked before every key; if it moved, typing stops there.
 - No portal, no root, no uinput: the compositor organ already runs in your session.
 
 **Your OK, per app.** Using an app this way acts as you would there (in a terminal it runs commands as you), so the
 first time per app the AI asks: a plan with the `drive` verb (`app`: the window's app, or `screen` where there's
 none). Say always and it uses that app directly after. As with the browser, trust given while it works on your own
 things doesn't cover acting on what strangers sent, and the other way round. The app is the window under the
-pointer (floating windows first), or the focused window for keys. Moving the pointer alone needs no OK.
+pointer (floating windows first), or the focused window for keys. Moving the pointer alone needs no OK. Before each
+press (every click of a double click too) the organ looks again: the same window must still be under the pointer,
+the stop must not have come, and nothing of yours may be there. A drag is checked along its whole path.
 
 **Never, whoever asks** (even an approved plan, even with "always" for everything): the Workspace, the LinuxAI
 session window (where you answer), and the question cards (the Quickshell layer `linuxai-questions`, while a
-question waits; if the core can't say, they count as waiting). The AI's keyboard never presses Super, which holds
-the screen's own shortcuts, and never sends Esc with a modifier.
+question waits; if the core can't say, they count as waiting). It can't move the pointer onto them, close, move,
+float or fullscreen those windows either. The AI's keyboard never presses Super, which holds the screen's own
+shortcuts, and never sends Esc with a modifier.
 
 **You stay in charge.** You share one mouse and keyboard with it:
 
@@ -65,13 +69,15 @@ the screen's own shortcuts, and never sends Esc with a modifier.
 | Super+Esc | Turns them back on (`screen.input.resumed`). The AI can't do this itself; your own account can (`resume` on the organ's socket) |
 
 Hyprland tells the organ about your Esc and clicks through non-consuming binds (`hyprland.lua`: they still reach
-your app) and the organ watches the pointer while the AI drives. The AI's own Esc and clicks come back the same
-way: each press of its own takes back exactly one event heard within a third of a second, so however often it presses
-Esc, your own two presses still stop it. The timing runs on a clock that only goes forward, so changing the system
+your app) and the organ watches the pointer while the AI drives. The AI's own Esc never comes back (see above), so
+every Esc heard is yours. Its own left, right and middle clicks do come back: each takes back exactly one event heard
+within a third of a second. Back and forward buttons aren't bound, so they take back nothing. The timing runs on a clock that only goes forward, so changing the system
 clock doesn't shorten or stretch a hold or the Esc-twice window.
 
 A stop is written down in your own runtime folder (`$XDG_RUNTIME_DIR/linuxai-hands-stopped`), so it outlasts a
-restart of the organ or the core; it goes when you turn the hands back on, or when you log out.
+restart of the organ or the core; it goes when you turn the hands back on, or when you log out. It's written whole
+and renamed into place; if it's there but can't be read, the hands start stopped. A stop that comes while an action
+waits its turn still holds: the organ checks again once the hands are its.
 
 Not covered yet: typing on your keyboard (other than Esc) while it drives isn't noticed, a click with a modifier
 held isn't either, a stop doesn't outlast logging out or restarting the machine, and a Workspace button to turn

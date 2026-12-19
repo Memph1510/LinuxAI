@@ -173,7 +173,7 @@ LATE_CHECKS = [
     # the human lifts, and the AI's own account asking first (docs/SCREEN.md).
     ("screen: the AI's hands click and type on the real screen; a stop holds until the human lifts it",
      "chmod 644 /tmp/hands.py; python3 /tmp/hands.py",
-     r"moved True clicked True typed True line arrived True stopped True AI can't resume True human resumes True"
+     r"moved True clicked True typed True line arrived True own Esc unheard True stopped True AI can't resume True human resumes True"
      r" works again True AI needs an OK True|no-hyprland", 300),
     ("mail sink over TLS, trusted by this VM; the core set up to send to it",
      "cd /tmp && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"

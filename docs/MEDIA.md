@@ -8,7 +8,8 @@ times, and edits tracks directly. It doesn't watch the screen or play the file a
 
 The looker (`linuxai-looker`, a user service: `cortex look-watch`) checks `~/Pictures`, `~/Videos` and `~/Music`
 every 30 seconds for files that are new or changed and have stopped changing (a download or copy still in progress
-waits; `.part` and `.crdownload` files are skipped).
+waits; `.part` and `.crdownload` files are skipped). Only files really inside those folders: a link to a file or
+folder somewhere else is never read, sent for a look or rewritten.
 
 | File | What it gets | Where it's kept |
 |---|---|---|
