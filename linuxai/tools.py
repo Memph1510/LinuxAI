@@ -10,6 +10,7 @@ Trust model (the human is the guardrail):
 from __future__ import annotations
 
 import base64
+import contextlib
 import difflib
 import hashlib
 import json
@@ -17,13 +18,15 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import artifacts, files, media, sysinfo, ui
+from . import artifacts, bench, files, media, sysinfo, ui
 from .config import Config
 from .memory import Memory
 
@@ -162,21 +165,41 @@ def sandbox_hidden(mail_dir: Path | None = None) -> list[str]:
     return out
 
 
-def sandbox_argv(cwd: str, hide: list[str]) -> list[str] | None:
-    """The bubblewrap command line a command runs under, or None without bubblewrap."""
+def sandbox_argv(cwd: str, hide: list[str], writable: str | None = None, network: bool = False) -> list[str] | None:
+    """The bubblewrap command line a command runs under, or None without bubblewrap.
+
+    `writable` is the AI's workbench (bench.py): the one folder its commands may change, which is also their home, so
+    a project's tools keep their caches there. `network` is only ever on for a bench the human opened to it."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
-    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--unshare-net", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv",
-            "--setenv", "PATH", SANDBOX_PATH, "--setenv", "HOME", str(Path.home()), "--setenv", "TERM", "dumb",
+    # A bench gets its own process namespace, with a /proc of its own: its commands see and signal only what they
+    # started, never the human's other programs (their environments, open files and working folders), and nothing
+    # they start outlives the run (outside review, Dec 19). Read-only commands outside a bench keep the real /proc,
+    # so `ps` and the like still show the machine.
+    args = [bwrap, *(["--unshare-pid"] if writable else []), "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp",
+            *([] if network else ["--unshare-net"]),
+            "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv",
+            "--setenv", "PATH", SANDBOX_PATH, "--setenv", "HOME", writable or str(Path.home()), "--setenv", "TERM", "dumb",
             "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8")]
+    if writable:
+        # A bench sees none of the human's own files, offline or not: their home (and anyone's), removable drives,
+        # mounts and shared scratch space are empty here. A bench opened to the internet could send anything it can
+        # read, and one that read them offline could have kept copies for later (outside review, Dec 19). The bench
+        # itself is bound back in below; what it needs from the human comes in by copy_in.
+        for d in dict.fromkeys(("/home", "/root", "/mnt", "/media", "/run/media", "/run/user", "/srv", "/var/tmp",
+                                str(Path.home()))):
+            if Path(d).is_dir():
+                args += ["--tmpfs", d]
     here = Path(cwd).is_dir()
     # /tmp is a fresh, empty scratch space (the real one holds sockets, e.g. the X display, and a read-only mount
     # doesn't stop connecting to a socket). A working folder inside it is shown, read-only. Hidden paths come after,
     # so nothing shown here uncovers them.
     if here and Path(cwd).resolve().is_relative_to("/tmp"):
         args += ["--ro-bind", cwd, cwd]
+    if writable:
+        args += ["--bind", writable, writable]
     for h in dict.fromkeys(hide):
         p = Path(h)
         try:
@@ -189,6 +212,14 @@ def sandbox_argv(cwd: str, hide: list[str]) -> list[str] | None:
     if here:
         args += ["--chdir", cwd]
     return args + ["--"]
+
+
+def _copy_new_file(src: Path, dest: Path) -> None:
+    """Copy a file to a path that must not exist yet, never through a link there (O_EXCL with O_NOFOLLOW)."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with open(src, "rb") as fin, os.fdopen(fd, "wb") as fout:
+        shutil.copyfileobj(fin, fout)
+    shutil.copystat(src, dest, follow_symlinks=False)
 
 
 def sandbox_ready() -> tuple[bool, str]:
@@ -520,6 +551,31 @@ TOOLS = [
            "note": {"type": "string", "description": "make, update: one line on what this version is or changes."},
            "id": {"type": "string", "description": "update, read: the artifact (from make or list)."},
            "version": {"type": "integer", "description": "read: which version (default the newest)."}},
+          ["op"]),
+    _tool("bench",
+          "Your own workbench: a private folder per job where you build and try things before the human sees them, "
+          "the way a developer works in their own copy first. Inside a bench nothing needs asking: write files, run "
+          "commands (builds, tests, scripts) and try again. Its commands run in the sandbox: the system and the "
+          "human's files read-only, the bench writable (it's also HOME there), no network unless the human opened "
+          "this bench to it. Bring the human only the finished, tested result, with deliver. ops: new {name, why}; "
+          "write {id, path, content}; read {id, path}; files {id}; copy_in {id, paths} (copies of the human's files "
+          "to work on; theirs stay as they are); run {id, command, timeout?} (runs in the bench folder); network "
+          "{id, why} (asks the human to let this bench reach the internet, e.g. to fetch a project's dependencies); "
+          "deliver {id, paths, to, note} (copies finished files from the bench into the human's folder `to`; the "
+          "human approves it like any write); drop {id}; list.",
+          {"op": {"type": "string", "enum": ["new", "write", "read", "files", "copy_in", "run", "network", "deliver",
+                                             "drop", "list"]},
+           "id": {"type": "string", "description": "The bench (from new or list)."},
+           "name": {"type": "string", "description": "new: a few words on what you're building."},
+           "why": {"type": "string", "description": "new, network: one line on what it's for."},
+           "path": {"type": "string", "description": "write, read: a path inside the bench, like src/main.py."},
+           "content": {"type": "string", "description": "write: the file's whole text."},
+           "paths": {"type": "array", "items": {"type": "string"},
+                     "description": "copy_in: the human's files or folders to copy in; deliver: files or folders in the bench."},
+           "command": {"type": "string", "description": "run: the bash command."},
+           "timeout": {"type": "integer", "description": "run: seconds before it's stopped (default 600, at most 3600)."},
+           "to": {"type": "string", "description": "deliver: the human's folder to put the result in."},
+           "note": {"type": "string", "description": "deliver: one line on what this is and how you tested it."}},
           ["op"]),
 ]
 TOOLS.append(_tool("more", "Read another page of a long result (results longer than one page come as a summary and page 1).",
@@ -1002,7 +1058,20 @@ class Toolbox:
         except (OSError, ValueError):
             return False
 
+    # Steps that ask the human in every mode, auto included, because they open a bench to the outside or write into
+    # the human's own folders. The human chose this on Dec 19; a list of standing permissions (just this once, for
+    # this turn, for this bench, …) is to come later and will be checked in _granted, the one place it plugs in.
+    ALWAYS_ASK = frozenset({"bench network", "deliver"})
+
+    def _granted(self, kind: str) -> bool:
+        """Whether a standing permission from the human covers this step without asking. None exist yet."""
+        return False
+
     def _gate(self, kind: str, auto_ok: bool, editable: str | None = None, prefix: str = "") -> ui.Decision:
+        if kind in self.ALWAYS_ASK:
+            if self._granted(kind):
+                return ui.Decision("run")
+            return ui.confirm(kind, "", editable=editable, suggest_prefix=prefix)
         if self.config.mode == "auto" or (self.config.mode == "trusted" and auto_ok):
             return ui.Decision("run")
         return ui.confirm(kind, "", editable=editable, suggest_prefix=prefix)
@@ -1249,6 +1318,302 @@ class Toolbox:
         ui.artifact(a)
         return (f"{'Made' if a['version'] == 1 else 'Updated'} artifact {a['id']} (version {a['version']}): it's showing "
                 f"beside the conversation. Kept at {a['path']}.")
+
+    # -- the AI's own workbench (bench.py) --
+    def t_bench(self, op: str, **kw: Any) -> str:
+        """Its own folders: writing and running there needs no approval; the network and delivering ask the human."""
+        try:
+            return self._bench(op, kw)
+        except bench.BenchError as e:
+            raise _Invalid(str(e)) from e
+
+    def _bench(self, op: str, kw: dict[str, Any]) -> str:
+        if op == "list":
+            found = bench.listing()
+            if not found:
+                return "No benches yet. Make one with new."
+            return "\n".join(f"{m['id']}  {m['name']}" + ("  [network]" if m.get("network") else "") for m in found)
+        if op == "new":
+            m = bench.new(str(kw.get("name") or ""), str(kw.get("why") or ""))
+            self.memory.log_action("bench", m["path"], "new", 0, m["why"])
+            return f"Bench {m['id']} is ready at {m['path']}. Nothing in it needs asking; no network yet."
+        bid = str(kw.get("id") or "")
+        m = bench.meta(bid)
+        if m.get("outside"):
+            self.outside_seen = True  # it holds things from the internet or the human's files
+        if op == "write":
+            f = bench.write(bid, kw.get("path"), kw.get("content"))
+            return f"Wrote {f} ({f.stat().st_size} bytes)."
+        if op == "read":
+            return bench.read(bid, kw.get("path"))
+        if op == "files":
+            found = bench.tree(bid)
+            if not found:
+                return f"Bench {bid} is empty."
+            return "\n".join(f"{rel}  {n} bytes" for rel, n in found)
+        if op == "drop":
+            bench.drop(bid)
+            self.memory.log_action("bench", bid, "dropped", 0, "")
+            return f"Dropped bench {bid}."
+        if op == "copy_in":
+            return self._bench_copy_in(bid, kw.get("paths"))
+        if op == "run":
+            return self._bench_run(bid, m, kw.get("command"), kw.get("timeout"))
+        if op == "network":
+            return self._bench_network(bid, m, str(kw.get("why") or ""))
+        if op == "deliver":
+            return self._bench_deliver(bid, kw.get("paths"), kw.get("to"), str(kw.get("note") or ""))
+        raise _Invalid(f"unknown op {op!r} (new, write, read, files, copy_in, run, network, deliver, drop, list)")
+
+    @staticmethod
+    def _paths_arg(paths: Any) -> list[str]:
+        if not isinstance(paths, list) or not paths or not all(_str(x) and x.strip() for x in paths):
+            raise _Invalid("paths must be a list of one or more paths")
+        return paths
+
+    def _hidden_from_bench(self, p: Path) -> bool:
+        """What the sandbox hides stays out of a bench too, and raw email, LinuxAI's keys, sockets and the benches."""
+        try:
+            real = p.resolve()
+        except OSError:
+            return True
+        if self._is_raw_mail(p) or self._is_secret(p) or real.is_relative_to(bench.root().resolve()):
+            return True
+        if p.is_socket() or p.is_fifo():
+            return True
+        return any(real == Path(h).resolve() or real.is_relative_to(Path(h).resolve())
+                   for h in sandbox_hidden(self.config.mail_dir) if h)
+
+    @staticmethod
+    def _real_folder_in(base: Path, rel: str) -> Path:
+        """A folder of the bench's own, made if missing, refused if it's a link (a bench command could have pointed it
+        anywhere, and copying through it would write outside the bench: outside review, Dec 19)."""
+        p = base / rel
+        try:
+            p.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or p.resolve() != base.resolve() / rel:
+            raise _Invalid(f"{rel} in the bench isn't a plain folder (a link?); remove it and copy in again")
+        return p
+
+    def _bench_copy_in(self, bid: str, paths: Any) -> str:
+        base = bench.path(bid)
+        dest_root = self._real_folder_in(base, "in")
+        done, skipped = [], []
+        for raw in self._paths_arg(paths):
+            src = self._path(raw)
+            if not src.exists():
+                raise _Invalid(f"there's nothing at {src}")
+            if self._hidden_from_bench(src):
+                raise _Invalid(f"{src} can't go into a bench")
+            total = self._size_of(src)
+            if bench.size(bid) + total > bench.MAX_BYTES:
+                raise _Invalid(f"{src} is too big for the bench (4 GB in all)")
+            dest = dest_root / src.name
+            n = 1
+            while os.path.lexists(dest):  # a dangling link counts as taken: copying onto it would follow it
+                n += 1
+                dest = dest_root / f"{src.name}-{n}"
+
+            def keep_out(folder: str, names: list[str]) -> list[str]:
+                out = [x for x in names if self._hidden_from_bench(Path(folder) / x)]
+                skipped.extend(str(Path(folder) / x) for x in out)
+                return out
+
+            if src.is_dir():
+                shutil.copytree(src, dest, symlinks=True, ignore=keep_out, ignore_dangling_symlinks=True)
+            else:
+                _copy_new_file(src, dest)
+            if not is_own_path(src, self._own()):
+                self.outside_seen = True  # a file that may have come from anyone (review M1)
+                bench.update(bid, outside=True)
+            # Kept in the bench's record (which its commands can't change), so opening it to the internet later says
+            # what of the human's it holds.
+            m = bench.meta(bid)
+            bench.update(bid, copied_in=[*(m.get("copied_in") or []), str(src)][-200:])
+            done.append(f"{src} → {dest.relative_to(base)}")
+            self.memory.log_action("bench", str(src), "copied in", 0, str(dest))
+        note = f"\nLeft out (LinuxAI's keys, raw email, sockets, its benches): {len(skipped)} item(s)." if skipped else ""
+        return "Copied into the bench (the originals are untouched):\n" + "\n".join(done) + note
+
+    def _size_of(self, src: Path) -> int:
+        if not src.is_dir():
+            return src.stat().st_size
+        total = 0
+        for dirpath, dirs, names in os.walk(src):
+            dirs[:] = [d for d in dirs if not self._hidden_from_bench(Path(dirpath) / d)]
+            for n in names:
+                try:
+                    total += os.lstat(os.path.join(dirpath, n)).st_size
+                except OSError:
+                    pass
+        return total
+
+    def _bench_run(self, bid: str, m: dict[str, Any], command: Any, timeout: Any) -> str:
+        if not _str(command) or not command.strip():
+            raise _Invalid("run needs a command")
+        ok, why = sandbox_ready()
+        if not ok:
+            return f"Refused: the workbench runs only in the sandbox, and it isn't working here ({why})."
+        here = str(bench.path(bid).resolve())
+        box = sandbox_argv(here, sandbox_hidden(self.config.mail_dir), writable=here, network=bool(m.get("network")))
+        if box is None:
+            return "Refused: the sandbox (bubblewrap) is gone."
+        secs = max(1, min(int(timeout or 600), 3600))
+        ui.out(ui.dim(f"  bench {bid}: {command}"))
+        try:
+            r = subprocess.run(box + ["bash", "-c", command], cwd=here, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, errors="replace", timeout=secs, check=False)
+            code, out, note = r.returncode, r.stdout or "", ""
+        except subprocess.TimeoutExpired as e:
+            raw = e.stdout or b""
+            code, out = -1, raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+            note = f"\n[stopped after {secs}s]"
+        if m.get("network") or reads_outside(command, here, (*self._own(), bench.root())):
+            self.outside_seen = True
+            if not m.get("outside"):
+                bench.update(bid, outside=True)
+        self.memory.log_action("bench", f"{bid}: {command}", "ran", code, out[-4000:])
+        if len(out) > 30_000:
+            out = "[cut: the start]\n" + out[-30_000:]
+        full = "\n[the bench is over 4 GB: drop files or the bench]" if bench.size(bid) > bench.MAX_BYTES else ""
+        return f"exit code: {code}\n{out or '(no output)'}{note}{full}"
+
+    def _bench_network(self, bid: str, m: dict[str, Any], why: str) -> str:
+        if m.get("network"):
+            return f"Bench {bid} can already reach the internet."
+        if self.mind:
+            return "Working behind the scenes, a bench can't be opened to the internet: the human has to say yes. Ask them with tell_human."
+        ui.out(f"\n{cyan_arrow()} {ui.bold('let bench ' + bid + ' reach the internet')}  ({m['name']})")
+        ui.out(ui.dim("  Its commands could then download, and send what they can read, anywhere."
+                      + (f"  Why: {why}" if why else "")))
+        brought = [str(x) for x in m.get("copied_in") or []]
+        if brought:
+            ui.out(ui.dim(f"  It holds {len(brought)} thing(s) copied in from your folders, which it could send too: "
+                          + ", ".join(brought[:5]) + (" …" if len(brought) > 5 else "")))
+        d = self._gate("bench network", auto_ok=False)
+        if d.action != "run":
+            self.memory.log_action("bench", bid, "network declined:" + d.text, None, why)
+            return self._declined(d)
+        bench.update(bid, network=True, outside=True)
+        self.memory.log_action("bench", bid, "network on", 0, why)
+        return f"Bench {bid} can reach the internet now (only this bench)."
+
+    def _bench_deliver(self, bid: str, paths: Any, to: Any, note: str) -> str:
+        if self.mind:
+            return ("Working behind the scenes, nothing leaves a bench: tell the human it's ready (tell_human) and "
+                    "deliver when they're there.")
+        base = bench.path(bid).resolve()
+        srcs = [bench.inside(bid, x) for x in self._paths_arg(paths)]
+        for s in srcs:
+            if not s.exists():
+                raise _Invalid(f"there's no {s.relative_to(base)} in bench {bid}")
+        dest = self._path(to)
+        real = dest.resolve()
+        if not real.is_relative_to(Path.home().resolve()) or real.is_relative_to(bench.root().resolve()):
+            raise _Invalid("to must be a folder of the human's, in their home")
+        if real.exists() and not real.is_dir():
+            raise _Invalid(f"{dest} is a file; to must be a folder")
+        plan, links = self._delivery_plan(base, srcs, real)
+        if not plan:
+            raise _Invalid("there are no files to deliver there (links in a bench aren't delivered)")
+        replaced = [t for _, t in plan if t.exists()]
+        ui.out(f"\n{cyan_arrow()} {ui.bold('deliver from bench ' + bid)}" + (f": {note}" if note else ""))
+        for s in srcs:
+            ui.out(f"  {s.relative_to(base)} → {real / s.name}")
+        ui.out(f"  {len(plan) - len(replaced)} new file(s), {len(replaced)} replaced")
+        for t in replaced[:20]:
+            ui.out(f"    replaces {t}")
+        if len(replaced) > 20:
+            ui.out(f"    … and {len(replaced) - 20} more")
+        if links:
+            ui.out(ui.dim(f"  {len(links)} link(s) in the bench aren't delivered"))
+        d = self._gate("deliver", auto_ok=False)
+        if d.action != "run":
+            self.memory.log_action("bench", f"{bid} → {real}", "declined:" + d.text, None, note)
+            return self._declined(d)
+        # Checked again now that the human has answered: nothing on the way may have become a link since.
+        plan, _ = self._delivery_plan(base, srcs, real)
+        written: list[Path] = []
+        for src, target in plan:
+            self._make_folders(real, target.parent)
+            fd, tmp = tempfile.mkstemp(prefix=".linuxai-", dir=target.parent)
+            try:
+                with open(src, "rb") as fin, os.fdopen(fd, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                shutil.copystat(src, tmp)
+                os.replace(tmp, target)  # replaces the name itself, never what a link there would point to
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            written.append(target)
+        for f in written[:2000]:
+            files.mark_written(f, why=note or f"from bench {bid}")
+        if self.core:
+            for s in srcs:
+                try:
+                    self.core.request("event", kind="file.changed",
+                                      data={"path": str(real / s.name), "by": "ai", "how": "bench", "why": note[:200]})
+                except (OSError, ValueError):
+                    pass
+        self.memory.log_action("bench", f"{bid} → {real}", "delivered", 0, note)
+        return f"Delivered {len(written)} file(s) from bench {bid} to {real}."
+
+    @staticmethod
+    def _no_links_between(top: Path, p: Path) -> None:
+        """Every part of p below top that exists must be the real thing, not a link (a link there would send the
+        write somewhere the human didn't approve: outside review, Dec 19)."""
+        cur = top
+        for part in p.relative_to(top).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise _Invalid(f"{cur} is a link; delivering through it could write somewhere else. Remove it or "
+                               f"deliver to another folder")
+
+    def _delivery_plan(self, base: Path, srcs: list[Path], real: Path) -> tuple[list[tuple[Path, Path]], list[Path]]:
+        """Each bench file and where it lands, every landing place checked before anything is asked or written."""
+        plan: list[tuple[Path, Path]] = []
+        links: list[Path] = []
+        for s in srcs:
+            if s.is_symlink():
+                links.append(s)
+                continue
+            pairs = [(s, real / s.name)] if not s.is_dir() else []
+            if s.is_dir():
+                for dirpath, dirs, names in os.walk(s):
+                    for x in [*dirs, *names]:
+                        if (Path(dirpath) / x).is_symlink():
+                            links.append(Path(dirpath) / x)
+                    dirs[:] = [x for x in dirs if not (Path(dirpath) / x).is_symlink()]
+                    for n in names:
+                        f = Path(dirpath) / n
+                        if not f.is_symlink() and f.is_file():
+                            pairs.append((f, real / s.name / f.relative_to(s)))
+            for src, target in pairs:
+                self._no_links_between(real, target)
+                if target.is_dir():
+                    raise _Invalid(f"{target} is a folder; deliver {src.name} somewhere else")
+                for parent in [*target.relative_to(real).parents][:-1]:
+                    q = real / parent
+                    if q.exists() and not q.is_dir():
+                        raise _Invalid(f"{q} is a file where a folder would go; deliver somewhere else")
+            plan += pairs
+        return plan, links
+
+    def _make_folders(self, top: Path, folder: Path) -> None:
+        cur = top
+        cur.mkdir(parents=True, exist_ok=True)
+        for part in folder.relative_to(top).parts:
+            cur = cur / part
+            try:
+                cur.mkdir()
+            except FileExistsError:
+                pass
+            if cur.is_symlink() or not cur.is_dir():
+                raise _Invalid(f"{cur} isn't a plain folder; stopped delivering")
 
     def t_files(self, op: str, **kw: Any) -> str:
         if op == "find":
