@@ -1197,6 +1197,8 @@ class Toolbox:
             hits = files.find(q, [root])
             if not hits:
                 return f"No files under {root} have {q!r} in their name or labels."
+            # File names and labels can come from anyone (a download, an attachment): outside review, Dec 19.
+            self.outside_seen = True
             return "\n".join(f"{h['path']}  ({h['modified']})" + (
                 "  " + "; ".join(f"{k}: {v}" for k, v in h["labels"].items() if k in ("about", "tags", "source", "made_by"))
                 if h.get("labels") else "") for h in hits)
@@ -1831,6 +1833,9 @@ class Toolbox:
         r = self.screen.request(op, **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
+        if op in ("windows", "active"):
+            # Window titles carry what the apps show: a mail's subject, a page's title (outside review, Dec 19).
+            self.outside_seen = True
         if op == "windows":
             return "\n".join(f"- {w['window']} {w['app']}: {w['title']!r} (workspace {w['workspace']}, at {w['at']}, size {w['size']})"
                              for w in r.get("windows", [])) or "No windows open."

@@ -1001,6 +1001,8 @@ def test_screen_tool_through_the_organ(env, tmp_path):
         assert "screen" in {t["name"] for t in tb.tools()}
         out, err = tb.execute("screen", {"op": "windows"})
         assert not err and "0x5a1 foot" in out
+        assert tb.outside_seen, "window titles show what the apps hold (a mail's subject): outside information"
+        tb.outside_seen = False
         shot, err = tb.execute("screen", {"op": "shot"})
         assert not err and shot[1]["type"] == "image" and tb.outside_seen
         out, err = tb.execute("screen", {"op": "point", "x": 10, "y": 20, "w": 50, "h": 10, "note": "here"})

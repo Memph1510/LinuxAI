@@ -121,12 +121,17 @@ def main():
     states["clicked"] = ask({"op": "input"}).get("input")
     time.sleep(3.5)  # past any hold from the click's own echo
     typed = ask({"op": "type", "text": "hands ok"})
+    # The AI's own Esc, twice: the app gets it, but Hyprland's stop key mustn't hear it (it sits on a key nothing
+    # binds), so the hands keep working and nothing is held or stopped.
+    esc1 = ask({"op": "key", "key": "esc"})
+    esc2 = ask({"op": "key", "key": "esc"})
+    after_esc = ask({"op": "type", "text": " esc ok"})
     entered = ask({"op": "key", "key": "return"})
     got = ""
     for _ in range(20):
         time.sleep(1)
         got = Path(out).read_text() if os.path.exists(out) else ""
-        if "hands ok" in got:
+        if "esc ok" in got:
             break
     ask({"op": "stop"})
     refused = ask({"op": "move", "x": x, "y": y})
@@ -138,11 +143,14 @@ def main():
     # Details first (what Hyprland reported and when, the hands' state at each step, any refusals, short), then the
     # line the boot test matches, so a failure's tail shows both.
     short = {k: str(v.get("error"))[:60] for k, v in {"move": moved, "click": clicked, "type": typed, "key": entered,
+                                                       "esc": esc1, "esc again": esc2, "after esc": after_esc,
                                                        "resume": by_human, "after": after,
                                                        "ai click": ai_click}.items() if not v.get("ok")}
     print("window", win.get("at"), win.get("size"), "cards", cards, "at", (x, y), "heard", [(round(t - t0, 2), w) for t, w in heard], "states", states, "refused", short)
     print("moved", moved.get("ok"), "clicked", clicked.get("ok"), "typed", typed.get("ok") and entered.get("ok"),
-          "line arrived", "hands ok" in got, "stopped", "stopped" in str(refused.get("error", "")),
+          "line arrived", "hands ok" in got,
+          "own Esc unheard", bool(esc1.get("ok") and esc2.get("ok") and after_esc.get("ok")) and "\x1b\x1b esc ok" in got
+          and not any(w == "esc" for _, w in heard), "stopped", "stopped" in str(refused.get("error", "")),
           "AI can't resume", not by_ai.get("ok"), "human resumes", bool(by_human.get("ok")), "works again", after.get("ok"),
           "AI needs an OK", "OK" in str(ai_click.get("error", "")))
 
