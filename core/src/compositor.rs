@@ -138,19 +138,32 @@ impl Organ {
     /// Keep a stop in `file`, and start stopped if one is written there already (the organ was restarted while the
     /// hands were stopped: they stay stopped until the human turns them back on).
     pub fn keeping_stop_in(mut self, file: PathBuf) -> Organ {
-        if let Ok(why) = std::fs::read_to_string(&file) {
-            let why = why.trim();
-            let why = if why.is_empty() { "stopped" } else { why };
-            self.guard.lk().stop(&format!("{why}; kept from before a restart"), hands::now());
+        match std::fs::read_to_string(&file) {
+            Ok(why) => {
+                let why = why.trim();
+                let why = if why.is_empty() { "stopped" } else { why };
+                self.guard.lk().stop(&format!("{why}; kept from before a restart"), hands::now());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // There, but it can't be read: whether the human had stopped the hands isn't known, so they start stopped
+            // (outside review, Dec 19: fail closed).
+            Err(e) => {
+                self.guard.lk().stop(&format!("a stop from before a restart couldn't be read ({e})"), hands::now());
+            }
         }
         self.stop_file = Some(file);
         self
     }
 
+    /// Keep the stop on disk (written whole, then renamed into place, so a crash never leaves half a file).
     fn write_stop(&self, why: &str) {
         if let Some(f) = &self.stop_file {
-            if let Err(e) = std::fs::write(f, why) {
+            let tmp = f.with_extension("tmp");
+            let r = std::fs::write(&tmp, why).and_then(|_| std::fs::rename(&tmp, f));
+            if let Err(e) = r {
+                // The stop still holds now; only a restart could lose it. Say so where the human looks.
                 eprintln!("linuxai compositor: couldn't keep the stop in {}: {e}", f.display());
+                self.tell_core("screen.input.stop_not_kept", json!({"why": e.to_string()}));
             }
         }
     }
@@ -197,12 +210,14 @@ impl Organ {
             }
             "workspace" => {
                 let a = self.target(req)?;
+                self.not_the_humans(&a)?;
                 let to = req["to"].as_i64().filter(|n| (1..=99).contains(n)).ok_or("to: a workspace number 1-99")?;
                 self.hypr.dispatch(&format!("hl.dsp.window.move({{ window = \"address:{a}\", workspace = \"{to}\", follow = false }})"))?;
                 Ok(json!({"ok": true, "window": a, "workspace": to}))
             }
             "fullscreen" | "float" | "close" => {
                 let a = self.target(req)?;
+                self.not_the_humans(&a)?;
                 let d = match req["op"].as_str().unwrap_or("") {
                     "fullscreen" => format!("hl.dsp.window.fullscreen({{ window = \"address:{a}\", action = \"toggle\" }})"),
                     "float" => format!("hl.dsp.window.float({{ window = \"address:{a}\", action = \"toggle\" }})"),
@@ -288,7 +303,12 @@ impl Organ {
             Heard::Stopped => self.after_stop("you pressed Esc twice"),
             Heard::Resumed => {
                 if let Some(f) = &self.stop_file {
-                    let _ = std::fs::remove_file(f);
+                    if let Err(e) = std::fs::remove_file(f) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            // Left on disk, the stop comes back after a restart: the safe side, but say so.
+                            eprintln!("linuxai compositor: couldn't clear the kept stop {}: {e}", f.display());
+                        }
+                    }
                 }
                 self.tell_core("screen.input.resumed", json!({"by": "human"}))
             }
@@ -375,6 +395,26 @@ impl Organ {
         crate::browser::covers(&r["mandates"], "drive", app, outside)
     }
 
+    /// Refused at a point that's the human's: the question cards, the Workspace or the session window.
+    fn untouchable_at(&self, x: f64, y: f64) -> Result<(), String> {
+        if self.on_question_cards(x, y)? {
+            return Err("that's where the human answers your questions: your hands never touch it".into());
+        }
+        if let Some(own) = self.window_at(x, y)?.as_ref().and_then(humans_own) {
+            return Err(format!("that's {own}, where the human answers you: your hands never touch it"));
+        }
+        Ok(())
+    }
+
+    /// Moving, closing or resizing the human's own windows is theirs to do (outside review, Dec 19).
+    fn not_the_humans(&self, a: &str) -> Result<(), String> {
+        let list = self.hypr.json("clients").map_err(|e| e.to_string())?;
+        if let Some(own) = list.as_array().and_then(|l| l.iter().find(|c| c["address"] == a)).and_then(humans_own) {
+            return Err(format!("that's {own}, where the human answers you: only they move or close it"));
+        }
+        Ok(())
+    }
+
     /// May the hands act in this window (or on no window: "screen")? The human's own controls never; otherwise the
     /// app the core says the human approved, or one the human trusts the AI with.
     fn may_use(&self, req: &Value, w: Option<&Value>, op: &str) -> Result<String, String> {
@@ -434,6 +474,9 @@ impl Organ {
     fn input(&self, op: &str, req: &Value) -> Result<Value, String> {
         self.may_act()?;
         let mut slot = self.hands.lk();
+        // Checked again now that the hands are ours: a stop that came while this waited its turn holds (outside
+        // review, Dec 19).
+        self.may_act()?;
         if slot.is_none() {
             *slot = Some(Box::new(hands::Wayland::connect()?));
         }
@@ -453,6 +496,7 @@ impl Organ {
         match op {
             "move" => {
                 let (x, y) = self.point_of(req, "x", "y")?;
+                self.untouchable_at(x, y)?;
                 self.warp(x, y)?;
                 Ok(json!({"ok": true, "at": [x, y]}))
             }
@@ -463,9 +507,21 @@ impl Organ {
                     return Err("that's where the human answers your questions: your hands never touch it".into());
                 }
                 let app = self.may_use(req, w.as_ref(), op)?;
+                let was = w.as_ref().map(|c| c["address"].clone()).unwrap_or(Value::Null);
+                // Right before each press: still the same window there, still not the human's (a first click can
+                // close a window and show another beneath it: outside review, Dec 19).
+                let same_place = || -> Result<(), String> {
+                    step()?;
+                    self.untouchable_at(x, y)?;
+                    let now = self.window_at(x, y)?.map(|c| c["address"].clone()).unwrap_or(Value::Null);
+                    if now != was {
+                        return Err("what's under that point changed: look again before acting".into());
+                    }
+                    Ok(())
+                };
                 self.warp(x, y)?;
                 hands::pause(30);
-                step()?;
+                same_place()?;
                 if op == "scroll" {
                     let down = req["dy"].as_i64().unwrap_or(0).clamp(-50, 50) as i32;
                     let right = req["dx"].as_i64().unwrap_or(0).clamp(-50, 50) as i32;
@@ -480,9 +536,9 @@ impl Organ {
                 for i in 0..count {
                     if i > 0 {
                         hands::pause(60);
-                        step()?;
+                        same_place()?;
                     }
-                    self.guard.lk().ours(false, true, hands::now());
+                    self.guard.lk().ours_click(b, hands::now());
                     dev.button(b, true)?;
                     hands::pause(30);
                     dev.button(b, false)?;
@@ -492,10 +548,10 @@ impl Organ {
             "drag" => {
                 let (x, y) = self.point_of(req, "x", "y")?;
                 let (tx, ty) = self.point_of(req, "to_x", "to_y")?;
-                for (px, py) in [(x, y), (tx, ty)] {
-                    if self.on_question_cards(px, py)? {
-                        return Err("that's where the human answers your questions: your hands never touch it".into());
-                    }
+                // The whole way, not just the ends: nothing held down passes over the human's own places.
+                for i in 0..=12 {
+                    let f = i as f64 / 12.0;
+                    self.untouchable_at((x + (tx - x) * f).round(), (y + (ty - y) * f).round())?;
                 }
                 let from = self.window_at(x, y)?;
                 let to = self.window_at(tx, ty)?;
@@ -507,7 +563,8 @@ impl Organ {
                 self.warp(x, y)?;
                 hands::pause(30);
                 step()?;
-                self.guard.lk().ours(false, true, hands::now());
+                self.untouchable_at(x, y)?;
+                self.guard.lk().ours_click(0x110, hands::now());
                 dev.button(0x110, true)?;
                 for i in 1..=12 {
                     hands::pause(16);
@@ -517,7 +574,7 @@ impl Organ {
                 }
                 hands::pause(30);
                 // Hyprland's bind fires on the press only, so the release has no echo to wait for.
-                self.guard.lk().ours(false, false, hands::now());
+                self.guard.lk().touched(hands::now());
                 dev.button(0x110, false)?;
                 Ok(json!({"ok": true, "from": [x, y], "to": [tx, ty], "app": app, "to_app": app_to}))
             }
@@ -531,8 +588,8 @@ impl Organ {
                     }
                     hands::text_strokes(text)?
                 };
-                // Keys go to the focused window: it's checked before the first key and again every few keys, in case
-                // focus moves (the human clicks elsewhere, or the pointer passes over another window).
+                // Keys go to the focused window: it's checked before every key, in case focus moves (the human clicks
+                // elsewhere, a key opens another window, or the pointer passes over another window).
                 let focused = || -> Result<Value, String> {
                     let w = self.hypr.json("activewindow").map_err(|e| e.to_string())?;
                     Ok(w)
@@ -551,13 +608,13 @@ impl Organ {
                     if let Some(syms) = load {
                         dev.load_keys(&syms)?;
                     }
-                    if n > 0 && n % 16 == 0 {
-                        let now_at = focused()?.get("address").cloned().unwrap_or(Value::Null);
-                        if now_at != at {
-                            return Err(format!("the focus moved away from {app} after {n} keys: stopped there"));
-                        }
+                    // Before every key, not every few: one key (a newline, say) can move the focus, and the next would
+                    // land in another window (outside review, Dec 19).
+                    let now_at = focused()?.get("address").cloned().unwrap_or(Value::Null);
+                    if now_at != at {
+                        return Err(format!("the focus moved away from {app} after {n} keys: stopped there"));
                     }
-                    self.guard.lk().ours(s.sym == hands::ESCAPE, false, hands::now());
+                    self.guard.lk().touched(hands::now());
                     dev.key(i, s.mods, true)?;
                     hands::pause(4);
                     dev.key(i, s.mods, false)?;
@@ -821,11 +878,13 @@ mod tests {
         assert_eq!(a["pointer_in_window"], json!({"x": 300.0, "y": 200.0}), "pointer relative to the window: {a}");
 
         assert_eq!(o.handle(&json!({"op": "focus", "app": "Chromium"}))["window"], "0x5a1");
-        assert_eq!(o.handle(&json!({"op": "workspace", "window": "0x5b2", "to": 3}))["ok"], true);
+        assert_eq!(o.handle(&json!({"op": "workspace", "window": "0x5a1", "to": 3}))["ok"], true);
+        assert!(o.handle(&json!({"op": "workspace", "window": "0x5b2", "to": 3}))["error"].as_str().unwrap().contains("only they"),
+                "the session window stays where the human put it");
         assert_eq!(o.handle(&json!({"op": "effects", "on": false}))["ok"], true);
         let got = asked.lk().clone();
         assert!(got.contains(&r#"dispatch hl.dsp.focus({ window = "address:0x5a1" })"#.to_string()), "{got:?}");
-        assert!(got.contains(&r#"dispatch hl.dsp.window.move({ window = "address:0x5b2", workspace = "3", follow = false })"#.to_string()));
+        assert!(got.contains(&r#"dispatch hl.dsp.window.move({ window = "address:0x5a1", workspace = "3", follow = false })"#.to_string()));
         assert!(got.iter().any(|g| g.starts_with("eval hl.config({ animations = { enabled = false }")), "{got:?}");
 
         // The Workspace never floats: tidy puts it back in the layout (the stand-in lists it as floating).
@@ -900,6 +959,9 @@ mod tests {
         told: Arc<Mutex<Vec<Value>>>,
         focus: Arc<Mutex<String>>,
         cursor: Arc<Mutex<(f64, f64)>>,
+        /// After this many more questions about the focused window, the focus moves to this one (a window popping up
+        /// mid-typing).
+        focus_moves: Arc<Mutex<Option<(usize, String)>>>,
     }
 
     fn stage(name: &str, mandates: Value, question_waiting: bool) -> (Organ, Stage) {
@@ -907,14 +969,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let st = Stage { dir: dir.clone(), asked: Default::default(), hands: Default::default(), told: Default::default(),
-                         focus: Arc::new(Mutex::new("0xa1".into())), cursor: Arc::new(Mutex::new((0.0, 0.0))) };
+                         focus: Arc::new(Mutex::new("0xa1".into())), cursor: Arc::new(Mutex::new((0.0, 0.0))),
+                         focus_moves: Default::default() };
         let clients = json!([
             {"address": "0xa1", "class": "gimp", "title": "photo.png", "workspace": {"id": 1}, "at": [0, 0], "size": [1000, 1080], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 0},
             {"address": "0xb2", "class": "foot", "title": "LinuxAI", "workspace": {"id": 1}, "at": [1000, 0], "size": [920, 540], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 1},
             {"address": "0xc3", "class": "Chromium", "title": "LinuxAI Workspace", "workspace": {"id": 1}, "at": [1000, 540], "size": [920, 540], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 2},
             {"address": "0xd4", "class": "chromium", "title": "A page", "workspace": {"id": -98, "name": "special:pages"}, "at": [0, 0], "size": [1920, 1080], "floating": false, "fullscreen": 0, "pid": 1, "focusHistoryID": 3}]);
         let l = UnixListener::bind(dir.join(".socket.sock")).unwrap();
-        let (rec, focus, cursor) = (st.asked.clone(), st.focus.clone(), st.cursor.clone());
+        let (rec, focus, cursor, moves) = (st.asked.clone(), st.focus.clone(), st.cursor.clone(), st.focus_moves.clone());
         std::thread::spawn(move || {
             for mut s in l.incoming().flatten() {
                 let mut buf = [0u8; 4096];
@@ -928,6 +991,13 @@ mod tests {
                     "j/layers" => json!({"eDP-1": {"levels": {"2": [{"namespace": "linuxai-questions", "x": 1528, "y": 38, "w": 380, "h": 640}],
                                                               "3": [{"namespace": "quickshell", "x": 0, "y": 0, "w": 1920, "h": 1080}]}}}).to_string(),
                     "j/activewindow" => {
+                        let mut m = moves.lk();
+                        match m.as_mut() {
+                            Some((0, to)) => { *focus.lk() = to.clone(); *m = None; }
+                            Some((n, _)) => *n -= 1,
+                            None => {}
+                        }
+                        drop(m);
                         let f = focus.lk().clone();
                         clients.as_array().unwrap().iter().find(|c| c["address"] == f.as_str()).cloned().unwrap_or(json!({})).to_string()
                     }
@@ -1042,6 +1112,39 @@ mod tests {
     }
 
     #[test]
+    fn typing_stops_the_moment_the_focus_moves() {
+        // A window takes the focus after the first key (a newline opened a dialog, say): the next key never lands
+        // there (outside review, Dec 19: focus was checked only every 16 keys).
+        let (o, st) = stage("focusmove", json!([{"verb": "drive", "target": "gimp"}]), false);
+        *st.focus_moves.lk() = Some((2, "0xd4".into()));
+        let r = o.handle(&from_ai(json!({"op": "type", "text": "abc"})));
+        assert!(r["error"].as_str().unwrap_or("").contains("focus moved away from gimp after 1 keys"), "{r}");
+        assert_eq!(pressed(&st), vec!["key a"], "only the key typed before the focus moved");
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn the_humans_windows_are_theirs_to_move_and_close() {
+        let (o, st) = stage("winops", json!([{"verb": "*", "target": "*"}]), true);
+        for op in ["close", "fullscreen", "float"] {
+            for app in ["foot", "Chromium"] {
+                let e = o.handle(&from_ai(json!({"op": op, "app": app})));
+                assert!(e["error"].as_str().unwrap_or("").contains("only they move or close it"), "{op} {app} → {e}");
+            }
+        }
+        let e = o.handle(&from_ai(json!({"op": "workspace", "window": "0xb2", "to": 4})));
+        assert!(e["error"].as_str().unwrap_or("").contains("only they"), "{e}");
+        assert!(!st.asked.lk().iter().any(|a| a.contains("window.close") || a.contains("window.move")), "{:?}", st.asked.lk());
+        assert_eq!(o.handle(&from_ai(json!({"op": "close", "app": "gimp"})))["ok"], true, "the AI's own apps it may");
+        // Not even the pointer goes onto the question cards or the session window.
+        for (x, y) in [(1600, 100), (1200, 100)] {
+            let e = o.handle(&from_ai(json!({"op": "move", "x": x, "y": y})));
+            assert!(e["error"].as_str().unwrap_or("").contains("never touch"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
     fn esc_twice_stops_the_hands_until_the_human_resumes() {
         let (o, st) = stage("stop", json!([{"verb": "drive", "target": "gimp"}]), false);
         o.heard("esc");
@@ -1058,11 +1161,9 @@ mod tests {
         assert_eq!(o.handle(&json!({"op": "resume", "_human": true}))["input"]["stopped"], false);
         assert!(st.told.lk().iter().any(|e| e["kind"] == "screen.input.resumed"));
         assert_eq!(o.handle(&from_ai(json!({"op": "type", "text": "a"})))["ok"], true);
-        // Its own Esc doesn't count as the human's.
+        // Its own Esc never reaches the stop bind (keycode 202), so pressing it changes nothing.
         assert_eq!(o.handle(&from_ai(json!({"op": "key", "key": "esc"})))["ok"], true);
-        o.heard("esc");
         assert_eq!(o.handle(&from_ai(json!({"op": "key", "key": "esc"})))["ok"], true);
-        o.heard("esc");
         assert_eq!(o.handle(&from_ai(json!({"op": "input"})))["input"]["stopped"], false);
         // It may stop itself, though.
         assert_eq!(o.handle(&from_ai(json!({"op": "stop"})))["input"]["stopped"], true);
@@ -1087,6 +1188,15 @@ mod tests {
         assert!(!file.exists(), "resuming clears it");
         let fresh = Organ::new(Hypr { dir: st.dir.clone() }, None).keeping_stop_in(file.clone());
         assert_eq!(fresh.handle(&json!({"op": "input"}))["input"]["stopped"], false);
+        // Written whole and renamed into place: nothing half-written left beside it.
+        fresh.handle(&json!({"op": "stop", "_human": true}));
+        assert!(file.exists() && !file.with_extension("tmp").exists());
+        std::fs::remove_file(&file).unwrap();
+        // A stop that's there but can't be read: the hands start stopped (outside review, Dec 19: fail closed).
+        std::fs::create_dir(&file).unwrap();
+        let unsure = Organ::new(Hypr { dir: st.dir.clone() }, None).keeping_stop_in(file.clone());
+        let r = unsure.handle(&from_ai(json!({"op": "type", "text": "a"})));
+        assert!(r["error"].as_str().unwrap_or("").contains("couldn't be read"), "{r}");
         let _ = std::fs::remove_dir_all(&st.dir);
     }
 
