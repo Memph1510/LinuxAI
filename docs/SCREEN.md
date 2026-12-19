@@ -106,6 +106,10 @@ has three ways to see, cheapest first, and none needs a graphics card:
 | `look {window \| app, area?, question}` | Just that area goes to the small looking model (`looking_at_screen` in the Models panel, Haiku by default), which answers the question in words | One small picture to a small model |
 | `shot {window? \| app?, area?, scale?}` | The picture itself, for the main model, cut to the area (never past the window's edge) and scaled down if asked | A picture to the main model |
 
+With looks turned off (`LINUXAI_LOOK=off`, as for photos in docs/MEDIA.md) `look` is refused and `read` still
+works. `shot` isn't covered by that setting: it is how the AI sees the screen at all, and it goes to the same main
+model the conversation already uses.
+
 The compositor organ's `shot` takes the area and scale; `read` and `look` are built on it (`linuxai/eyes.py`).
 What's on screen is outside information either way. The words are read with page mode 11 (sparse text), which
 suits menus, buttons and table cells better than prose mode. `LINUXAI_OCR_LANG` picks other languages if their

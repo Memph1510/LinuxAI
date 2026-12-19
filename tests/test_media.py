@@ -265,3 +265,29 @@ def test_a_look_that_isnt_json_fails_cleanly(tmp_path):
         media._parse_look("I can't see anything.")
     d = media._parse_look('{"about": "Rain on a windshield", "tags": ["rain", "", "night!"]}')
     assert d == {"about": "Rain on a windshield", "tags": ["rain", "night"], "seen": ""}
+
+
+def test_a_look_in_the_conversation_follows_the_humans_looks_setting(env, monkeypatch):
+    """Looks off: no look at all. Local (the default): each look asks, even in auto mode. On: looks run as asked."""
+    tb, d = env
+    _photo = d / "truck.jpg"
+    _photo.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64)
+    monkeypatch.setattr(media, "kind", lambda p: "photo")
+    looked = []
+    monkeypatch.setattr(media, "understand", lambda p, **k: (looked.append(p.name), {"look": {
+        "about": "a truck", "tags": ["truck"], "seen": "a truck at a dock"}})[1])
+    from linuxai import ui
+    asked = []
+    monkeypatch.setattr(ui, "confirm", lambda kind, *a, **k: (asked.append(kind), ui.Decision("skip"))[1])
+
+    monkeypatch.setenv("LINUXAI_LOOK", "off")
+    out, _ = tb.execute("media", {"op": "look", "path": "truck.jpg"})
+    assert "turned looks off" in out and not asked and not looked
+
+    monkeypatch.delenv("LINUXAI_LOOK")
+    out, _ = tb.execute("media", {"op": "look", "path": "truck.jpg"})
+    assert asked == ["media look"] and "declined" in out and not looked, "local asks, even in auto mode"
+
+    monkeypatch.setenv("LINUXAI_LOOK", "on")
+    out, _ = tb.execute("media", {"op": "look", "path": "truck.jpg"})
+    assert asked == ["media look"] and looked == ["truck.jpg"] and "a truck" in out, "on: no question"
