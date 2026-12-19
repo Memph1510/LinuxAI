@@ -27,6 +27,9 @@ or MKV). A photo keeps its look in the labels even without exiftool.
 - **Nothing is sent until you turn looks on.** Out of the box the looker only makes transcripts, on this machine.
   Photos and videos in the watched folders go to a model only after you set `LINUXAI_LOOK=on`, and only with an
   API key.
+- **The same holds when the AI looks in a conversation** (the `media` tool's look): with looks off it can't look at
+  all; with looks local (the default) each look asks you first, whatever mode the session is in; only with looks on
+  does it look as it's asked to. Transcribing and reading tracks stay on this machine either way.
 - **Transcripts never leave the machine** as files. They're made by whisper.cpp with the speech-to-text model.
 - **The look sends the photo** (at most 1024 pixels on a side) **or 4 small frames** and the start of the transcript
   to the model for the `looking_at_files` job (default `claude-haiku-5-5`, set in the models table like any job).
