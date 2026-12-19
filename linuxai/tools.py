@@ -1874,9 +1874,20 @@ class Toolbox:
             return "Error: look needs a question (what you want to know about that area)."
         if op == "look":
             from . import media
-            if media.look_mode() == "off":
+            looks = media.look_mode()
+            if looks == "off":
                 return ("Refused: the human has turned looks off (LINUXAI_LOOK=off), so no area goes to the looking "
                         "model. read still works on this machine.")
+            if looks != "on":
+                # As with photos (docs/MEDIA.md): until the human turns looks on, each one asks (outside review, Dec 19).
+                if self.mind:
+                    return ("Looks aren't turned on, so a look at the screen needs the human's OK, and working behind "
+                            "the scenes there's no one to ask: use read (on this machine), or wait for the human.")
+                ui.out(f"\n{cyan_arrow()} {ui.bold('screen look')} " + ui.dim(
+                    "(sends that area of the screen to the looking model; looks aren't turned on, so this asks you each time)"))
+                d = ui.confirm("screen look", "")
+                if d.action != "run":
+                    return self._declined(d)
         r = self.screen.request("shot", **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"

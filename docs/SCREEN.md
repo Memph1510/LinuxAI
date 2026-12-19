@@ -113,7 +113,8 @@ has three ways to see, cheapest first, and none needs a graphics card:
 | `shot {window? \| app?, area?, scale?}` | The picture itself, for the main model, cut to the area (never past the window's edge) and scaled down if asked | A picture to the main model |
 
 With looks turned off (`LINUXAI_LOOK=off`, as for photos in docs/MEDIA.md) `look` is refused and `read` still
-works. `shot` isn't covered by that setting: it is how the AI sees the screen at all, and it goes to the same main
+works. Until you turn looks on (`LINUXAI_LOOK=on`), each `look` asks you first, and working behind the scenes it's
+refused. `shot` isn't covered by that setting: it is how the AI sees the screen at all, and it goes to the same main
 model the conversation already uses.
 
 The compositor organ's `shot` takes the area and scale; `read` and `look` are built on it (`linuxai/eyes.py`).
