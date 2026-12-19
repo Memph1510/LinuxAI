@@ -17,7 +17,8 @@ use std::time::Duration;
 
 /// How long the AI's hands wait after the human last touched the mouse or keyboard.
 pub const HOLD_SECS: f64 = 3.0;
-/// Our own Esc or click comes back as an event from Hyprland's bind; events this soon after one are ours.
+/// Our own Esc or click comes back as an event from Hyprland's bind. Each one we press takes back exactly one event
+/// heard within this long; any more are the human's.
 const ECHO_SECS: f64 = 0.35;
 /// How far the pointer may be from where the AI left it before it counts as the human moving it (pixels).
 pub const MOVED_PX: f64 = 3.0;
@@ -273,8 +274,10 @@ pub struct Guard {
     pub stopped: Option<(f64, String)>,
     held_until: f64,
     why_held: String,
-    esc_echo_until: f64,
-    click_echo_until: f64,
+    /// The AI's own presses still to come back, each with the time it stops waiting (one echo each: one press of ours
+    /// never hides the human's).
+    esc_echoes: Vec<f64>,
+    click_echoes: Vec<f64>,
     kill: KillSwitch,
     /// Where the AI left the pointer, while it drives (to notice the human moving it).
     pub expected: Option<(f64, f64)>,
@@ -297,8 +300,8 @@ impl Guard {
     /// The human pressed Esc, clicked, or asked to resume (Hyprland binds: "esc", "touch", "resume").
     pub fn human(&mut self, what: &str, t: f64) -> Heard {
         match what {
-            "esc" if t < self.esc_echo_until => Heard::Nothing,
-            "touch" if t < self.click_echo_until => Heard::Nothing,
+            "esc" if take_echo(&mut self.esc_echoes, t) => Heard::Nothing,
+            "touch" if take_echo(&mut self.click_echoes, t) => Heard::Nothing,
             "esc" => {
                 if self.kill.on_escape(t) {
                     self.stop("you pressed Esc twice", t);
@@ -355,13 +358,15 @@ impl Guard {
         Ok(())
     }
 
-    /// We're about to press Esc, or a mouse button: Hyprland's bind will echo it back.
+    /// We're about to press Esc, or a mouse button: Hyprland's bind will echo that one press back.
     pub fn ours(&mut self, esc: bool, click: bool, t: f64) {
         if esc {
-            self.esc_echo_until = t + ECHO_SECS;
+            self.esc_echoes.retain(|until| *until > t);
+            self.esc_echoes.push(t + ECHO_SECS);
         }
         if click {
-            self.click_echo_until = t + ECHO_SECS;
+            self.click_echoes.retain(|until| *until > t);
+            self.click_echoes.push(t + ECHO_SECS);
         }
         self.last_input = t;
     }
@@ -393,8 +398,21 @@ impl Guard {
     }
 }
 
+/// An event heard at `t`: is it one of our own presses coming back? Takes that one press off the list.
+fn take_echo(echoes: &mut Vec<f64>, t: f64) -> bool {
+    echoes.retain(|until| *until > t);
+    if echoes.is_empty() {
+        return false;
+    }
+    echoes.remove(0);
+    true
+}
+
+/// Seconds on a clock that only goes forward (a change to the system clock doesn't shorten or stretch a hold or the
+/// Esc-twice window). Starts well above zero, so a zeroed field reads as long ago.
 pub fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    1000.0 + START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 // ---- the devices ------------------------------------------------------------------------------------------------
@@ -707,11 +725,44 @@ mod tests {
         let mut g = Guard::default();
         g.ours(true, false, 50.0);
         assert_eq!(g.human("esc", 50.1), Heard::Nothing);
+        g.ours(true, false, 50.15);
         assert_eq!(g.human("esc", 50.2), Heard::Nothing, "its own Esc twice doesn't stop it either");
         assert_eq!(g.human("touch", 50.2), Heard::Held, "a click right then is the human's (the AI pressed no button)");
         g.ours(false, true, 60.0);
         assert_eq!(g.human("touch", 60.1), Heard::Nothing);
         assert_eq!(g.human("esc", 60.1), Heard::Held, "the human's Esc while the AI clicks counts");
+    }
+
+    #[test]
+    fn the_ais_own_esc_never_hides_the_humans_esc_twice() {
+        // The AI presses Esc again and again; the human presses it twice in between. Each press of the AI's takes
+        // back one event only, so the human's two still stop the hands.
+        let mut g = Guard::default();
+        g.ours(true, false, 70.0);
+        assert_eq!(g.human("esc", 70.05), Heard::Nothing, "the AI's own");
+        g.ours(true, false, 70.2);
+        assert_eq!(g.human("esc", 70.25), Heard::Nothing, "the AI's own");
+        assert_eq!(g.human("esc", 70.3), Heard::Held, "the human's, though the AI pressed Esc just before");
+        g.ours(true, false, 70.4);
+        assert_eq!(g.human("esc", 70.45), Heard::Nothing, "the AI's own");
+        assert_eq!(g.human("esc", 70.5), Heard::Stopped, "the human's second within a second");
+        // An echo that never came stops waiting: it doesn't swallow a later Esc.
+        let mut g = Guard::default();
+        g.ours(true, false, 80.0);
+        assert_eq!(g.human("esc", 81.0), Heard::Held);
+        // The same for clicks.
+        let mut g = Guard::default();
+        g.ours(false, true, 90.0);
+        assert_eq!(g.human("touch", 90.05), Heard::Nothing);
+        assert_eq!(g.human("touch", 90.1), Heard::Held, "one click of the AI's hides one event, not the next");
+    }
+
+    #[test]
+    fn the_clock_only_goes_forward() {
+        let a = now();
+        assert!(a >= 1000.0);
+        pause(5);
+        assert!(now() > a);
     }
 
     #[test]

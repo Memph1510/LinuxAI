@@ -100,6 +100,9 @@ pub struct Organ {
     pub hands: Mutex<Option<Box<dyn Device>>>,
     /// Whether the human has stopped or is holding the AI's hands.
     pub guard: Mutex<hands::Guard>,
+    /// Where a stop is written down, so it outlasts a restart of the organ (in the human's own runtime folder, which
+    /// only they can write; it goes at logout).
+    pub stop_file: Option<PathBuf>,
 }
 
 fn err(e: impl std::fmt::Display) -> Value {
@@ -128,7 +131,28 @@ fn app_of(c: &Value) -> String {
 
 impl Organ {
     pub fn new(hypr: Hypr, core: Option<Client>) -> Organ {
-        Organ { hypr, core, promoted: Default::default(), hands: Mutex::new(None), guard: Mutex::new(hands::Guard::default()) }
+        Organ { hypr, core, promoted: Default::default(), hands: Mutex::new(None), guard: Mutex::new(hands::Guard::default()),
+                stop_file: None }
+    }
+
+    /// Keep a stop in `file`, and start stopped if one is written there already (the organ was restarted while the
+    /// hands were stopped: they stay stopped until the human turns them back on).
+    pub fn keeping_stop_in(mut self, file: PathBuf) -> Organ {
+        if let Ok(why) = std::fs::read_to_string(&file) {
+            let why = why.trim();
+            let why = if why.is_empty() { "stopped" } else { why };
+            self.guard.lk().stop(&format!("{why}; kept from before a restart"), hands::now());
+        }
+        self.stop_file = Some(file);
+        self
+    }
+
+    fn write_stop(&self, why: &str) {
+        if let Some(f) = &self.stop_file {
+            if let Err(e) = std::fs::write(f, why) {
+                eprintln!("linuxai compositor: couldn't keep the stop in {}: {e}", f.display());
+            }
+        }
     }
 
     /// The window the request names: by address, or the most recently used window of an app.
@@ -262,7 +286,12 @@ impl Organ {
         let got = self.guard.lk().human(what, t);
         match got {
             Heard::Stopped => self.after_stop("you pressed Esc twice"),
-            Heard::Resumed => self.tell_core("screen.input.resumed", json!({"by": "human"})),
+            Heard::Resumed => {
+                if let Some(f) = &self.stop_file {
+                    let _ = std::fs::remove_file(f);
+                }
+                self.tell_core("screen.input.resumed", json!({"by": "human"}))
+            }
             Heard::Held | Heard::Nothing => {}
         }
     }
@@ -274,6 +303,7 @@ impl Organ {
     }
 
     fn after_stop(&self, why: &str) {
+        self.write_stop(why);
         // Whatever is held goes. (An action under way sees the stop at its next step and ends; it holds `hands`.)
         if let Ok(mut h) = self.hands.try_lock() {
             if let Some(d) = h.as_mut() {
@@ -486,7 +516,8 @@ impl Organ {
                     self.warp((x + (tx - x) * f).round(), (y + (ty - y) * f).round())?;
                 }
                 hands::pause(30);
-                self.guard.lk().ours(false, true, hands::now());
+                // Hyprland's bind fires on the press only, so the release has no echo to wait for.
+                self.guard.lk().ours(false, false, hands::now());
                 dev.button(0x110, false)?;
                 Ok(json!({"ok": true, "from": [x, y], "to": [tx, ty], "app": app, "to_app": app_to}))
             }
@@ -727,7 +758,8 @@ fn serve(organ: Arc<Organ>, stream: UnixStream) {
 /// `linuxai-core compositor [--socket PATH] [--core SOCKET]`, started by the Hyprland session.
 pub fn run(socket: PathBuf, core: Option<Client>) -> std::io::Result<()> {
     let hypr = Hypr::from_env().ok_or_else(|| std::io::Error::other("not inside a Hyprland session (HYPRLAND_INSTANCE_SIGNATURE unset)"))?;
-    let organ = Arc::new(Organ::new(hypr, core));
+    let run = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let organ = Arc::new(Organ::new(hypr, core).keeping_stop_in(run.join("linuxai-hands-stopped")));
     organ.watch_events();
     organ.watch_pointer();
     organ.follow_power();
@@ -1034,6 +1066,27 @@ mod tests {
         assert_eq!(o.handle(&from_ai(json!({"op": "input"})))["input"]["stopped"], false);
         // It may stop itself, though.
         assert_eq!(o.handle(&from_ai(json!({"op": "stop"})))["input"]["stopped"], true);
+        let _ = std::fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn a_stop_outlasts_a_restart_until_the_human_resumes() {
+        let (o, st) = stage("keepstop", json!([{"verb": "drive", "target": "gimp"}]), false);
+        let file = st.dir.join("hands-stopped");
+        let o = o.keeping_stop_in(file.clone());
+        o.heard("esc");
+        o.heard("esc");
+        assert!(file.exists(), "the stop is written down");
+        // The organ restarts: the hands are still stopped, and the AI still can't turn them back on.
+        let again = Organ::new(Hypr { dir: st.dir.clone() }, None).keeping_stop_in(file.clone());
+        let r = again.handle(&from_ai(json!({"op": "type", "text": "a"})));
+        assert!(r["error"].as_str().unwrap().contains("kept from before a restart"), "{r}");
+        assert!(again.handle(&from_ai(json!({"op": "resume"})))["error"].as_str().unwrap().contains("only the human"));
+        assert!(file.exists());
+        assert_eq!(again.handle(&json!({"op": "resume", "_human": true}))["input"]["stopped"], false);
+        assert!(!file.exists(), "resuming clears it");
+        let fresh = Organ::new(Hypr { dir: st.dir.clone() }, None).keeping_stop_in(file.clone());
+        assert_eq!(fresh.handle(&json!({"op": "input"}))["input"]["stopped"], false);
         let _ = std::fs::remove_dir_all(&st.dir);
     }
 

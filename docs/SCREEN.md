@@ -66,11 +66,17 @@ the screen's own shortcuts, and never sends Esc with a modifier.
 
 Hyprland tells the organ about your Esc and clicks through non-consuming binds (`hyprland.lua`: they still reach
 your app) and the organ watches the pointer while the AI drives. The AI's own Esc and clicks come back the same
-way; for a third of a second after each, those are taken as its own.
+way: each press of its own takes back exactly one event heard within a third of a second, so however often it presses
+Esc, your own two presses still stop it. The timing runs on a clock that only goes forward, so changing the system
+clock doesn't shorten or stretch a hold or the Esc-twice window.
+
+A stop is written down in your own runtime folder (`$XDG_RUNTIME_DIR/linuxai-hands-stopped`), so it outlasts a
+restart of the organ or the core; it goes when you turn the hands back on, or when you log out.
 
 Not covered yet: typing on your keyboard (other than Esc) while it drives isn't noticed, a click with a modifier
-held isn't either, the stop is kept by the organ (restarting the session clears it), and a Workspace button to turn
-the hands back on is still to come. Checked with unit tests and a stand-in Hyprland; not yet on a real screen.
+held isn't either, a stop doesn't outlast logging out or restarting the machine, and a Workspace button to turn
+the hands back on is still to come. Checked with unit tests, a stand-in Hyprland, and the boot test on a real
+Hyprland screen in a VM; not yet on a laptop.
 
 ## Starting the screen
 
