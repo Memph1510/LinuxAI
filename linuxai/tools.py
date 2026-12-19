@@ -1611,6 +1611,8 @@ class Toolbox:
             hits = files.find(q, [root])
             if not hits:
                 return f"No files under {root} have {q!r} in their name or labels."
+            # File names and labels can come from anyone (a download, an attachment): outside review, Dec 19.
+            self.outside_seen = True
             return "\n".join(f"{h['path']}  ({h['modified']})" + (
                 "  " + "; ".join(f"{k}: {v}" for k, v in h["labels"].items() if k in ("about", "tags", "source", "made_by"))
                 if h.get("labels") else "") for h in hits)
@@ -1683,6 +1685,9 @@ class Toolbox:
         if not media.kind(p):
             return "Error: that isn't a photo, video or recording."
         if op == "tracks":
+            # Track titles, languages and the file's own tags come with the file, from whoever made it (outside
+            # review, Dec 19).
+            self.outside_seen = True
             try:
                 return media.describe_tracks(media.probe(p))
             except (ValueError, RuntimeError) as e:
@@ -2249,6 +2254,9 @@ class Toolbox:
         r = self.screen.request(op, **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
+        if op in ("windows", "active"):
+            # Window titles carry what the apps show: a mail's subject, a page's title (outside review, Dec 19).
+            self.outside_seen = True
         if op == "windows":
             return "\n".join(f"- {w['window']} {w['app']}: {w['title']!r} (workspace {w['workspace']}, at {w['at']}, size {w['size']})"
                              for w in r.get("windows", [])) or "No windows open."
@@ -2269,9 +2277,20 @@ class Toolbox:
             return "Error: look needs a question (what you want to know about that area)."
         if op == "look":
             from . import media
-            if media.look_mode() == "off":
+            looks = media.look_mode()
+            if looks == "off":
                 return ("Refused: the human has turned looks off (LINUXAI_LOOK=off), so no area goes to the looking "
                         "model. read still works on this machine.")
+            if looks != "on":
+                # As with photos (docs/MEDIA.md): until the human turns looks on, each one asks (outside review, Dec 19).
+                if self.mind:
+                    return ("Looks aren't turned on, so a look at the screen needs the human's OK, and working behind "
+                            "the scenes there's no one to ask: use read (on this machine), or wait for the human.")
+                ui.out(f"\n{cyan_arrow()} {ui.bold('screen look')} " + ui.dim(
+                    "(sends that area of the screen to the looking model; looks aren't turned on, so this asks you each time)"))
+                d = ui.confirm("screen look", "")
+                if d.action != "run":
+                    return self._declined(d)
         r = self.screen.request("shot", **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"

@@ -184,10 +184,9 @@ impl Workspace {
                         self.inner.lk().insert(child.clone());
                         let cdp = self.cdp.clone();
                         std::thread::spawn(move || {
-                            let _ = cdp.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]}), Some(&child));
-                            let _ = cdp.call("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true,
-                                                                            "flatten": true}), Some(&child));
-                            let _ = cdp.call("Runtime.runIfWaitingForDebugger", json!({}), Some(&child));
+                            if let Err(e) = keep_child_offline(|m, p| cdp.call(m, p, Some(&child))) {
+                                eprintln!("linuxai workspace: a frame inside the Workspace stays paused: {e}");
+                            }
                         });
                     }
                     "Target.detachedFromTarget" if sid == self.session || self.inner.lk().contains(sid) => {
@@ -334,6 +333,17 @@ impl Workspace {
     }
 }
 
+/// A frame or worker inside the Workspace waits for the debugger before it runs anything: it's let run only once its
+/// requests go through the guard and its own children wait the same way. If either step fails it stays paused, so
+/// nothing in it can reach the network (outside review, Dec 19: the results were dropped and it ran anyway).
+fn keep_child_offline(call: impl Fn(&str, Value) -> std::io::Result<Value>) -> Result<(), String> {
+    call("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]})).map_err(|e| e.to_string())?;
+    call("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}))
+        .map_err(|e| e.to_string())?;
+    call("Runtime.runIfWaitingForDebugger", json!({})).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +390,22 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn a_frame_whose_guard_fails_never_runs() {
+        for fails in ["Fetch.enable", "Target.setAutoAttach"] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let r = keep_child_offline(|m, _| {
+                asked.borrow_mut().push(m.to_string());
+                if m == fails { Err(std::io::Error::other("gone")) } else { Ok(json!({})) }
+            });
+            assert!(r.is_err());
+            assert!(!asked.borrow().iter().any(|m| m == "Runtime.runIfWaitingForDebugger"), "{fails}: {:?}", asked.borrow());
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        assert!(keep_child_offline(|m, _| { asked.borrow_mut().push(m.to_string()); Ok(json!({})) }).is_ok());
+        assert_eq!(asked.borrow().last().unwrap(), "Runtime.runIfWaitingForDebugger");
     }
 
     #[test]

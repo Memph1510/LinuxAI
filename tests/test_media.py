@@ -239,8 +239,10 @@ def test_the_ai_reads_media_as_data_and_edits_beside_the_original(env, stt):
     tb.mind = True
     out, _ = tb.execute("media", {"op": "trim", "path": "dock.mp4", "start": "1"})
     assert "behind the scenes" in out
+    tb.outside_seen = False
     out, _ = tb.execute("media", {"op": "tracks", "path": "dock.mp4"})
     assert "track 2: subtitle" in out, "reading tracks is fine behind the scenes"
+    assert tb.outside_seen, "track titles and tags come with the file, from whoever made it"
 
 
 def test_replacing_the_original_asks(env, stt):
@@ -291,3 +293,19 @@ def test_a_look_in_the_conversation_follows_the_humans_looks_setting(env, monkey
     monkeypatch.setenv("LINUXAI_LOOK", "on")
     out, _ = tb.execute("media", {"op": "look", "path": "truck.jpg"})
     assert asked == ["media look"] and looked == ["truck.jpg"] and "a truck" in out, "on: no question"
+
+
+def test_the_watcher_never_follows_a_link_out_of_the_watched_folders(tmp_path):
+    pics = tmp_path / "Pictures"
+    pics.mkdir()
+    private = tmp_path / "private"
+    private.mkdir()
+    secret = private / "id-card.jpg"
+    secret.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 100)
+    os.utime(secret, (1_700_000_000, 1_700_000_000))
+    (pics / "id-card.jpg").symlink_to(secret)
+    (pics / "elsewhere").symlink_to(private, target_is_directory=True)
+    own = pics / "truck.jpg"
+    own.write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 100)
+    os.utime(own, (1_700_000_000, 1_700_000_000))
+    assert media.due([pics], settled=0, can_look=True) == [own]
