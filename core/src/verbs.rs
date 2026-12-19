@@ -65,6 +65,18 @@ pub const VERBS: &[VerbSpec] = &[
               carries data (a query or fragment) while working on outside information. The first time per site needs \
               the human's OK; if they say always, the browser tool acts on that site directly after. site: the page's \
               origin (\"https://dat.com\"); op: click | type | key | go | open; the rest as in the browser tool." },
+    VerbSpec { name: "drive", organ: "compositor",
+        args: &[("app", true), ("op", true), ("x", false), ("y", false), ("to_x", false), ("to_y", false), ("button", false),
+                ("count", false), ("dx", false), ("dy", false), ("key", false), ("text", false), ("window", false)],
+        effect: Effect::External, target: "app", explain: "use the mouse and keyboard in {app}: {op}",
+        doc: "Use the human's mouse and keyboard in an app on screen, as they would: click, drag, scroll, a key or \
+              typing. It acts as the human in that app (in a terminal it runs commands as them), so the first time per \
+              app needs their OK; if they say always, the screen tool acts in that app directly after. app: the \
+              window's app as the screen tool's windows op shows it (\"gimp\", \"libreoffice-calc\"), or \"screen\" \
+              where no window is; op: click | drag | scroll | key | type; x, y (to_x, to_y): screen pixels, or \
+              inside the window given; the rest as in the screen tool. The \
+              human's own controls (the Workspace, the LinuxAI session, the question cards) are never touched. Esc \
+              twice stops it until they turn it back on." },
     VerbSpec { name: "send_email", organ: "mail",
         args: &[("to", true), ("subject", true), ("text", true), ("in_reply_to", false)],
         effect: Effect::External, target: "to", explain: "email {to}: \"{subject}\"\n{text}",
