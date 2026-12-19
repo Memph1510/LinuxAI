@@ -18,7 +18,7 @@ pub const PICTURE_BACKENDS: [&str; 3] = ["local_gpu", "paid", "local_cpu"];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// (job, what it's for, the environment variable it has always read, the default)
-pub const JOBS: [(&str, &str, &str, &str); 8] = [
+pub const JOBS: [(&str, &str, &str, &str); 9] = [
     ("thinking", "the AI you talk with", "LINUXAI_MODEL", "claude-opus-5-5"),
     ("thinking_effort", "how hard it thinks", "LINUXAI_EFFORT", "high"),
     ("background", "the AI working behind the scenes (email, events, plans that need judgment)", "LINUXAI_MIND_MODEL", ""),
@@ -26,6 +26,7 @@ pub const JOBS: [(&str, &str, &str, &str); 8] = [
     ("pictures", "making pictures from a description, in order of preference", "LINUXAI_IMAGE_ORDER", "local_gpu,paid,local_cpu"),
     ("speech_to_text", "your voice to text (a whisper.cpp model file)", "LINUXAI_WHISPER_MODEL", "~/.local/share/linuxai/models/ggml-base.en.bin"),
     ("looking_at_files", "the one look at each photo, video or recording when it's saved", "LINUXAI_LOOK_MODEL", "claude-haiku-5-5"),
+    ("looking_at_screen", "a quick look at part of an app's window, when its text alone doesn't answer", "LINUXAI_SCREEN_MODEL", "claude-haiku-5-5"),
     ("speaking", "the AI's voice (a Piper .onnx voice file, or espeak-ng)", "LINUXAI_PIPER_VOICE", "espeak-ng"),
 ];
 

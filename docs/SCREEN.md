@@ -101,6 +101,27 @@ where your pointer is (what "this" means outside the browser), screenshots to lo
 app while it talks, arranging windows, and using the mouse and keyboard in an app you've said it may (above).
 Screenshots count as outside information, like web pages and email.
 
+### Eyes for apps it can't read as data (Dec 2026)
+
+Most of what the AI works on is data: files, pages, mail. For a desktop app, a game's menu or a remote screen it
+has three ways to see, cheapest first, and none needs a graphics card:
+
+| op | What happens | Cost |
+|---|---|---|
+| `read {window \| app, x?, y?, w?, h?}` | The words in that window or area, read on this machine (Tesseract), each with its box on screen. The AI points at or clicks the middle of a box | Nothing leaves the machine; a few hundred tokens of text |
+| `look {window \| app, area?, question}` | Just that area goes to the small looking model (`looking_at_screen` in the Models panel, Haiku by default), which answers the question in words | One small picture to a small model |
+| `shot {window? \| app?, area?, scale?}` | The picture itself, for the main model, cut to the area (never past the window's edge) and scaled down if asked | A picture to the main model |
+
+With looks turned off (`LINUXAI_LOOK=off`, as for photos in docs/MEDIA.md) `look` is refused and `read` still
+works. Until you turn looks on (`LINUXAI_LOOK=on`), each `look` asks you first, and working behind the scenes it's
+refused. `shot` isn't covered by that setting: it is how the AI sees the screen at all, and it goes to the same main
+model the conversation already uses.
+
+The compositor organ's `shot` takes the area and scale; `read` and `look` are built on it (`linuxai/eyes.py`).
+What's on screen is outside information either way. The words are read with page mode 11 (sparse text), which
+suits menus, buttons and table cells better than prose mode. `LINUXAI_OCR_LANG` picks other languages if their
+Tesseract data is installed.
+
 ## Events the always-on layer shows
 
 | Event | Shown as |
