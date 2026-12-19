@@ -695,11 +695,24 @@ SCREEN_TOOLS = [
           "screen); point {x, y, w, h, note?, magnify?, window? | app?} (outline an area for the human while you talk "
           "about it, over any app; magnify also shows it enlarged, for small print; coordinates are on screen, or "
           "inside the window given; read them off a shot); "
-          "focus / fullscreen / float / close {window | app}; workspace {window | app, to}.",
-          {"op": {"type": "string", "enum": ["windows", "active", "shot", "point", "focus", "fullscreen", "float", "close", "workspace"]},
+          "focus / fullscreen / float / close {window | app}; workspace {window | app, to}. "
+          "Your hands on the human's mouse and keyboard, for apps that have no better way in (use the browser tool "
+          "for pages, files and commands for files): move {x, y}; click {x, y, button? (left|right|middle), count? (2 "
+          "for a double click)}; drag {x, y, to_x, to_y}; scroll {x, y, dy? (notches down, negative up), dx?}; key "
+          "{key (\"ctrl+s\", \"enter\", \"alt+f4\")} and type {text} go to the focused window; coordinates as for point. "
+          "Look with shot first and after. Using an app this way acts as the human would there, so the first time per "
+          "app needs their OK: submit a plan with the `drive` verb (they can say always for that app). The human's "
+          "own controls (the Workspace, the LinuxAI session, the question cards) are never yours to touch, and the "
+          "Super key is theirs. The human shares the mouse: while they move it, click or type, your hands wait; Esc "
+          "twice stops them until the human turns them back on (input tells you; stop stops them yourself).",
+          {"op": {"type": "string", "enum": ["windows", "active", "shot", "point", "focus", "fullscreen", "float", "close", "workspace",
+                                             "move", "click", "drag", "scroll", "key", "type", "input", "stop"]},
            "window": {"type": "string"}, "app": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"},
            "w": {"type": "number"}, "h": {"type": "number"}, "note": {"type": "string"}, "magnify": {"type": "boolean"},
-           "to": {"type": "integer"}},
+           "to": {"type": "integer"}, "to_x": {"type": "number"}, "to_y": {"type": "number"},
+           "button": {"type": "string", "enum": ["left", "right", "middle", "back", "forward"]},
+           "count": {"type": "integer"}, "dx": {"type": "integer"}, "dy": {"type": "integer"},
+           "key": {"type": "string"}, "text": {"type": "string"}},
           ["op"]),
 ]
 
@@ -1663,7 +1676,11 @@ class Toolbox:
     def t_screen(self, op: str, **kw: Any) -> Any:
         if not self.screen:
             raise _Invalid("there's no graphical screen in this session")
-        args = {k: v for k, v in kw.items() if v is not None and k in ("window", "app", "x", "y", "w", "h", "note", "magnify", "to")}
+        args = {k: v for k, v in kw.items() if v is not None and k in
+                ("window", "app", "x", "y", "w", "h", "note", "magnify", "to", "to_x", "to_y", "button", "count", "dx", "dy",
+                 "key", "text")}
+        if self.outside_seen and op in ("click", "drag", "scroll", "key", "type"):
+            args["taint"] = "outside"  # acting on what strangers sent needs the trust given for that (as the browser)
         r = self.screen.request(op, **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
