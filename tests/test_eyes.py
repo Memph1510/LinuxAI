@@ -140,3 +140,18 @@ def test_shot_of_an_area_passes_the_area_and_scale(tb):
     assert "divide positions in it by 0.5" in out[0]["text"]
     tb.t_screen("point", x=1, y=2, w=3, h=4, scale=0.5)
     assert "scale" not in tb.screen.asked[-1][1]
+
+
+def test_looks_off_means_no_look_at_the_screen_either(tb, monkeypatch):
+    tb.screen = FakeScreen(b"\xff\xd8picture")
+
+    class Client:
+        class messages:
+            @staticmethod
+            def create(**kw):
+                raise AssertionError("nothing may go to the model with looks off")
+
+    tb.look_client = Client()
+    monkeypatch.setenv("LINUXAI_LOOK", "off")
+    out = tb.t_screen("look", app="x", question="what is this?")
+    assert "turned looks off" in out and not tb.screen.asked, "not even a screenshot is taken"

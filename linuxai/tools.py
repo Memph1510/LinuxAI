@@ -1586,9 +1586,19 @@ class Toolbox:
         if self.mind:
             return "Working behind the scenes, media files aren't looked at or changed here: submit_plan, or wait for the human."
         if op in ("look", "transcribe"):
+            looks = media.look_mode()
+            if op == "look" and looks == "off":
+                return ("Refused: the human has turned looks off (LINUXAI_LOOK=off), so no photo or video goes to a "
+                        "model. transcribe and tracks still work on this machine; ask the human if a look is needed.")
             ui.out(f"\n{cyan_arrow()} {ui.bold(op)} {p}" + ui.dim(
-                " (the look sends the picture or a few frames to the model)" if op == "look" else " (on this machine)"))
-            d = self._gate("media", auto_ok=True)
+                " (the look sends the picture or a few frames to the model"
+                + (")" if looks == "on" else "; looks aren't turned on, so this asks you each time)")
+                if op == "look" else " (on this machine)"))
+            if op == "look" and looks != "on":
+                # Looks are the human's to turn on (docs/MEDIA.md): until then each one asks, whatever the mode.
+                d = ui.confirm("media look", "")
+            else:
+                d = self._gate("media", auto_ok=True)
             if d.action != "run":
                 return self._declined(d)
             try:
@@ -2151,6 +2161,11 @@ class Toolbox:
         args = {k: v for k, v in kw.items() if v is not None and k in ("window", "app", "x", "y", "w", "h")}
         if op == "look" and not (question or "").strip():
             return "Error: look needs a question (what you want to know about that area)."
+        if op == "look":
+            from . import media
+            if media.look_mode() == "off":
+                return ("Refused: the human has turned looks off (LINUXAI_LOOK=off), so no area goes to the looking "
+                        "model. read still works on this machine.")
         r = self.screen.request("shot", **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
