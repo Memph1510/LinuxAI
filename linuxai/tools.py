@@ -1174,6 +1174,8 @@ class Toolbox:
             hits = files.find(q, [root])
             if not hits:
                 return f"No files under {root} have {q!r} in their name or labels."
+            # File names and labels can come from anyone (a download, an attachment): outside review, Dec 19.
+            self.outside_seen = True
             return "\n".join(f"{h['path']}  ({h['modified']})" + (
                 "  " + "; ".join(f"{k}: {v}" for k, v in h["labels"].items() if k in ("about", "tags", "source", "made_by"))
                 if h.get("labels") else "") for h in hits)

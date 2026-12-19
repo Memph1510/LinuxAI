@@ -23,6 +23,7 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 PREFIX = "user.linuxai."
 LABELS = ("about", "tags", "made_by", "why", "at", "task", "source")
@@ -36,6 +37,7 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _TEXT = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
 _TABLE = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
 _MAX_XML = 64 * 1024 * 1024  # one part of a document, unzipped: enough for any real file, not for a zip bomb
+_MAX_DOC = 256 * 1024 * 1024  # all the parts of one document read together, unzipped
 
 
 # -- labels ---------------------------------------------------------------------------------------------------------
@@ -127,10 +129,31 @@ def _xml(z: zipfile.ZipFile, name: str) -> ET.Element | None:
         return None
     if info.file_size > _MAX_XML:
         raise ValueError(f"{name} is {info.file_size // 1_000_000} MB unpacked, too large to read")
-    data = z.read(name)
-    if b"<!DOCTYPE" in data[:4096] or b"<!ENTITY" in data[:4096]:
-        raise ValueError(f"{name} declares its own entities, which a document never needs")
+    # All the parts read from one document count together (many sheets just under the limit are still too much).
+    used = getattr(z, "_linuxai_read", 0) + info.file_size
+    if used > _MAX_DOC:
+        raise ValueError(f"the document is over {_MAX_DOC // 1_000_000} MB unpacked, too large to read")
+    z._linuxai_read = used  # type: ignore[attr-defined]
+    data = z.read(name)  # zipfile stops at the size the archive gives, and a wrong one fails its check
+    _no_entities(name, data)
     return ET.fromstring(data)
+
+
+def _no_entities(name: str, data: bytes) -> None:
+    """Refuse a part that declares a DTD or entities, in any encoding (expat reads UTF-16 too; a search for the bytes
+    "<!DOCTYPE" doesn't: outside review, Dec 19). A document never needs them."""
+    def refuse(*_: object) -> None:
+        raise ValueError(f"{name} declares its own entities, which a document never needs")
+
+    p = expat.ParserCreate()
+    p.StartDoctypeDeclHandler = refuse
+    p.EntityDeclHandler = refuse
+    p.UnparsedEntityDeclHandler = refuse
+    p.ExternalEntityRefHandler = refuse
+    try:
+        p.Parse(data, True)
+    except expat.ExpatError as e:
+        raise ValueError(f"{name} isn't well-formed XML ({e})") from None
 
 
 def _docx(z: zipfile.ZipFile) -> str:
