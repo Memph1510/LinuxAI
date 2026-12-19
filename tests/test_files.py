@@ -103,6 +103,13 @@ def test_a_document_that_declares_entities_is_refused(tmp_path):
         z.writestr("word/document.xml", '<!DOCTYPE d [<!ENTITY a "aaaa">]><d>&a;</d>')
     with pytest.raises(ValueError, match="entities"):
         files.read_document(p)
+    # The same in UTF-16, which a search for the bytes "<!DOCTYPE" doesn't see (outside review, Dec 19).
+    p16 = tmp_path / "bomb16.docx"
+    with zipfile.ZipFile(p16, "w") as z:
+        z.writestr("word/document.xml", '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE d [<!ENTITY a "aaaa">]><d>&a;</d>'
+                   .encode("utf-16"))
+    with pytest.raises(ValueError, match="entities"):
+        files.read_document(p16)
     (tmp_path / "not.docx").write_text("plain text")
     with pytest.raises(ValueError, match="valid"):
         files.read_document(tmp_path / "not.docx")
@@ -168,6 +175,9 @@ def test_the_files_tool_labels_finds_and_exports(env):
     assert tb.outside_seen  # a document's words can come from anyone
     out, err = tb.execute("files", {"op": "export", "path": "loads.csv", "to": "docx"})
     assert "can't export .csv to .docx" in out
+    tb.outside_seen = False
+    out, err = tb.execute("files", {"op": "find", "query": "loads", "under": str(d)})
+    assert str(d / "loads.csv") in out and tb.outside_seen, "file names can come from anyone"
     if _xattrs_work(d):
         out, err = tb.execute("files", {"op": "label", "path": "loads.csv", "about": "December loads"})
         assert out == "Labelled loads.csv."
@@ -212,3 +222,21 @@ def _md(d):
     p = d / "x.md"
     p.write_text("# Hi")
     return p
+
+
+def test_a_document_too_large_all_together_is_refused(tmp_path, monkeypatch):
+    # Each sheet under the limit for one part, but all of them together over the limit for a document.
+    p = tmp_path / "many.xlsx"
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    sheet = f'<worksheet xmlns="{ns}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{"x" * 3000}</t></is></c></row></sheetData></worksheet>'
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("xl/workbook.xml", f'<workbook xmlns="{ns}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                   '<sheets>' + "".join(f'<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>' for i in range(1, 6)) + '</sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   + "".join(f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>' for i in range(1, 6)) + '</Relationships>')
+        for i in range(1, 6):
+            z.writestr(f"xl/worksheets/sheet{i}.xml", sheet)
+    assert "## Sheet: S5" in files.read_document(p), "reads whole under the usual limit"
+    monkeypatch.setattr(files, "_MAX_DOC", 10_000)
+    with pytest.raises(ValueError, match="too large"):
+        files.read_document(p)

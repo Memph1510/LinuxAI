@@ -110,6 +110,7 @@ def test_look_asks_the_small_model_about_just_that_area(tb, monkeypatch):
 
     tb.look_client = Client()
     monkeypatch.setenv("LINUXAI_SCREEN_MODEL", "small-looker")
+    monkeypatch.setenv("LINUXAI_LOOK", "on")
     out = tb.t_screen("look", app="blender", x=0, y=0, w=300, h=80, question="Where is the save button?")
     assert "A red Save button at 120, 30." in out and "[10, 20]" in out and "412 tokens" in out
     assert seen["model"] == "small-looker" and seen["max_tokens"] == 500
@@ -119,8 +120,9 @@ def test_look_asks_the_small_model_about_just_that_area(tb, monkeypatch):
     assert "needs a question" in tb.t_screen("look", app="blender")
 
 
-def test_look_failing_points_to_read_and_shot(tb):
+def test_look_failing_points_to_read_and_shot(tb, monkeypatch):
     tb.screen = FakeScreen(b"\xff\xd8picture")
+    monkeypatch.setenv("LINUXAI_LOOK", "on")
 
     class Broken:
         class messages:
@@ -155,3 +157,29 @@ def test_looks_off_means_no_look_at_the_screen_either(tb, monkeypatch):
     monkeypatch.setenv("LINUXAI_LOOK", "off")
     out = tb.t_screen("look", app="x", question="what is this?")
     assert "turned looks off" in out and not tb.screen.asked, "not even a screenshot is taken"
+
+
+def test_until_looks_are_on_each_look_at_the_screen_asks(tb, monkeypatch):
+    # Local mode (the default) means nothing goes to a model without the human's OK, the screen included.
+    from linuxai import ui
+    tb.screen = FakeScreen(b"\xff\xd8picture")
+    sent = []
+
+    class Client:
+        class messages:
+            @staticmethod
+            def create(**kw):
+                sent.append(kw)
+                return SimpleNamespace(content=[SimpleNamespace(text="A dialog.")], model=kw["model"],
+                                       usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+    tb.look_client = Client()
+    monkeypatch.delenv("LINUXAI_LOOK", raising=False)
+    asked = []
+    monkeypatch.setattr(ui, "confirm", lambda kind, *a, **k: (asked.append(kind), ui.Decision("skip"))[1])
+    out = tb.t_screen("look", app="x", question="what is this?")
+    assert asked == ["screen look"] and "declined" in out and not sent and not tb.screen.asked
+    monkeypatch.setattr(ui, "confirm", lambda kind, *a, **k: (asked.append(kind), ui.Decision("run"))[1])
+    assert "A dialog." in tb.t_screen("look", app="x", question="what is this?") and len(sent) == 1
+    tb.mind = True
+    assert "no one to ask" in tb.t_screen("look", app="x", question="what is this?") and len(sent) == 1
