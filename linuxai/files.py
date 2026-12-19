@@ -26,7 +26,7 @@ from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
 PREFIX = "user.linuxai."
-LABELS = ("about", "tags", "made_by", "why", "at", "task", "source")
+LABELS = ("about", "tags", "made_by", "why", "at", "task", "source", "seen", "looked")
 DOCUMENTS = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".pdf"}
 MAX_LABEL = 1000  # bytes per label: a label says what the file is, it isn't a copy of it
 
@@ -108,7 +108,7 @@ def find(query: str, roots: list[Path], limit: int = 20, scan: int = 50_000) -> 
     hits = []
     for p in _walk(roots, scan):
         lab = labels(p)
-        hay = (p.name + " " + " ".join(lab.get(k, "") for k in ("about", "tags", "source", "why"))).lower()
+        hay = (p.name + " " + " ".join(lab.get(k, "") for k in ("about", "tags", "source", "why", "seen"))).lower()
         if all(w in hay for w in words):
             try:
                 mtime = p.stat().st_mtime

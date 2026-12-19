@@ -61,3 +61,5 @@ and plans. It reads the core's event log; window titles and pages are outside in
 | `linuxai/files.py` | reading documents, labels, finding, export (standard library only) |
 | `linuxai/tools.py` | `read_file` for documents and labels, labelling what the AI writes, the `files` tool |
 | `tests/test_files.py` | round trips for each format, labels, find, export, the change list |
+
+Photos, video and recordings get the same treatment, understood once when they're saved: see MEDIA.md.

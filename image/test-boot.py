@@ -158,6 +158,9 @@ CHECKS = [
 # agreement the AI proposes stays unconfirmed until the human confirms it. Scripts: image/vmcheck/.
 VMCHECK = Path(__file__).resolve().parent / "vmcheck"
 LATE_CHECKS = [
+    ("media: a video keeps its transcript inside and is trimmed by track; the looker is running",
+     "chmod 644 /tmp/media.py; runuser -u linuxai -- python3 /tmp/media.py",
+     r"kept a transcript track and a description read 2 trimmed True labels True exiftool True looker active", 300),
     # The AI's hands on the real screen: click into a window and type through the virtual keyboard, the stop that only
     # the human lifts, and the AI's own account asking first (docs/SCREEN.md).
     ("screen: the AI's hands click and type on the real screen; a stop holds until the human lifts it",
@@ -375,6 +378,7 @@ def main() -> int:
         copy_in(con, VMCHECK / "smtp_sink.py", "/tmp/smtp_sink.py")
         copy_in(con, VMCHECK / "mail_and_agreements.py", "/tmp/vmcheck.py")
         copy_in(con, VMCHECK / "ai_account.py", "/tmp/aicheck.py")
+        copy_in(con, VMCHECK / "media.py", "/tmp/media.py")
         copy_in(con, VMCHECK / "hands.py", "/tmp/hands.py")
         for name, cmd, expect, *limit in LATE_CHECKS:
             out = con.run(cmd, limit[0] if limit else 180)

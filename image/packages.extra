@@ -9,6 +9,8 @@ git
 poppler
 chromium
 imagemagick
+ffmpeg
+perl-image-exiftool
 whisper-cpp
 espeak-ng
 alsa-utils
