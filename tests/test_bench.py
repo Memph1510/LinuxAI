@@ -319,3 +319,18 @@ def test_a_bench_cant_see_the_humans_other_programs(home):
         assert int(r.strip().splitlines()[-1]) < 10, "only the bench's own processes: " + r
     finally:
         p.kill()
+
+
+@pytest.mark.parametrize("mode", ["auto", "trusted"])
+def test_even_in_auto_mode_the_internet_and_delivery_ask(home, asked, mode):
+    log, answer = asked
+    tb = _toolbox()
+    tb.config.mode = mode
+    tb.t_bench("new", name="ship")
+    tb.t_bench("write", id="ship", path="dist/a.txt", content="a\n")
+    answer["action"] = "skip"
+    assert "declined" in tb.t_bench("network", id="ship", why="packages")
+    assert not bench.meta("ship")["network"]
+    r = tb.t_bench("deliver", id="ship", paths=["dist"], to=str(home / "Projects"), note="")
+    assert "declined" in r and not (home / "Projects").exists()
+    assert log == ["bench network", "deliver"]

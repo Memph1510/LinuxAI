@@ -1058,7 +1058,20 @@ class Toolbox:
         except (OSError, ValueError):
             return False
 
+    # Steps that ask the human in every mode, auto included, because they open a bench to the outside or write into
+    # the human's own folders. The human chose this on Dec 19; a list of standing permissions (just this once, for
+    # this turn, for this bench, …) is to come later and will be checked in _granted, the one place it plugs in.
+    ALWAYS_ASK = frozenset({"bench network", "deliver"})
+
+    def _granted(self, kind: str) -> bool:
+        """Whether a standing permission from the human covers this step without asking. None exist yet."""
+        return False
+
     def _gate(self, kind: str, auto_ok: bool, editable: str | None = None, prefix: str = "") -> ui.Decision:
+        if kind in self.ALWAYS_ASK:
+            if self._granted(kind):
+                return ui.Decision("run")
+            return ui.confirm(kind, "", editable=editable, suggest_prefix=prefix)
         if self.config.mode == "auto" or (self.config.mode == "trusted" and auto_ok):
             return ui.Decision("run")
         return ui.confirm(kind, "", editable=editable, suggest_prefix=prefix)

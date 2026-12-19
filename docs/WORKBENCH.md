@@ -27,6 +27,10 @@ What leaves a bench asks you first, like any other write: you see where it goes,
 file it would replace. Nothing is delivered through a link in the destination (a link there would send the file
 somewhere you didn't approve), and links inside the bench aren't delivered at all. What it delivers is labelled as made by the AI, with its note (docs/FILES.md).
 
+These two ask in every mode, auto included: opening a bench to the internet and delivering into your folders
+always wait for your yes. A list of standing permissions (just this once, for this turn, for this bench, and so on)
+may come later; it plugs in at one place, `Toolbox._granted`, and until then there are none.
+
 ## Where benches are
 
 `~/.local/share/linuxai/bench/<name>/` (or `$XDG_DATA_HOME/linuxai/bench`), each folder readable only by you, with
@@ -74,7 +78,7 @@ call, per bench, and really is off until you say yes; a bench can't read your ho
 though what you copied in stays; a bench can't open itself to the internet by rewriting its record; copying in never
 follows a link out of the bench; delivering never writes through a link and lists what it replaces; a bench can't
 see your other programs; delivering asks and labels what it brings, only into your own
-folders and only from the bench; behind the scenes it builds but nothing leaves. The sandbox tests run where
+folders; both still ask in auto and trusted mode and only from the bench; behind the scenes it builds but nothing leaves. The sandbox tests run where
 bubblewrap works (CI's test job installs it); elsewhere they're skipped.
 
 ## Not done yet
@@ -84,3 +88,6 @@ bubblewrap works (CI's test job installs it); elsewhere they're skipped.
   per bench would enforce it.
 - Seeing a bench in the Workspace. On purpose for now: you said you only want the finished result.
 - Snapshots of your own files before a delivery replaces them (the btrfs undo in BLUEPRINT).
+- Standing permissions for the steps that always ask (bench internet, delivery): just this once, for this turn,
+  for this bench, and other scopes you curate. You asked on Dec 19 to start with asking every time and build this
+  list later.
