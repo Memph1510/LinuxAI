@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- Nothing here reaches the network: the page talks to the OS only through its private channel, and every frame
+     inside it (an artifact's box) inherits this, so a frame can't send anything out or send itself to a web address.
+     The browser organ also keeps the whole tab off the network (core/src/workspace.rs). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LinuxAI Workspace</title>
 <style>
@@ -131,6 +135,20 @@ button { cursor: pointer; }
 .mrow .from { font-size: 11.5px; color: var(--fg-faint); }
 .mrow .from.you { color: var(--you); }
 
+/* What the AI made for you (an artifact): a card in the conversation, opened beside it */
+.art { border: 1px solid var(--ai); border-radius: 9px; padding: 10px 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; background: var(--ai-soft); text-align: left; }
+.art .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art .meta { grid-column: 1; }
+.art .btn { grid-row: 1 / span 2; grid-column: 2; }
+.art.on { box-shadow: 0 0 0 1px var(--ai) inset; }
+.art-h { display: flex; gap: 8px; align-items: center; padding: 8px 10px; flex-wrap: wrap; }
+.art-h .t { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art-h select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; color: var(--fg); font: 12px var(--mono); }
+.art-note { padding: 0 10px 6px; font-size: 12.5px; color: var(--fg-dim); }
+.art-box { flex: 1; min-height: 0; margin: 0 10px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; overflow: hidden; display: flex; }
+.art-box iframe { border: 0; width: 100%; height: 100%; background: #fff; }
+.art-box .doc { background: var(--panel); }
+
 /* Half a screen: the conversation beside what you're looking at; files fold in under it. */
 @media (max-width: 1100px) {
   .app { grid-template-columns: minmax(0, 1fr) minmax(300px, 45%); grid-template-areas: "talk side" "talk files"; grid-template-rows: minmax(0, 1.6fr) minmax(0, 1fr); }
@@ -170,6 +188,7 @@ button { cursor: pointer; }
       <button class="tab" data-tab="work" role="tab">Work</button>
       <button class="tab" data-tab="activity" role="tab">Happening</button>
       <button class="tab" data-tab="models" role="tab">Models</button>
+      <button class="tab" data-tab="art" role="tab" id="artTab" hidden>Made for you</button>
     </div>
     <div class="pane on" id="pane-doc"><div class="doc" id="doc"><div class="empty">Pick one of your files to see it here as the AI sees it: its words, its tracks, what's in it, and its labels.</div></div></div>
     <div class="pane" id="pane-page">
@@ -183,6 +202,12 @@ button { cursor: pointer; }
       <div class="scroll" id="steps" style="flex:1.2"><div class="empty">Pick a piece of work to see its steps.</div></div>
     </div>
     <div class="pane" id="pane-activity"><div class="scroll" id="activity" style="padding-top:8px"></div></div>
+    <div class="pane" id="pane-art">
+      <div class="art-h"><span class="t" id="artTitle"></span><span class="pill s-running" id="artKind"></span>
+        <select id="artVersion" aria-label="Which version"></select><button class="btn" id="artClose" type="button">Close</button></div>
+      <div class="art-note" id="artNote"></div>
+      <div class="art-box" id="artBox"></div>
+    </div>
     <div class="pane" id="pane-models"><div class="panel-h"><span class="label">Which model does what</span><span class="label" id="modelsNote"></span></div><div class="scroll" id="models"></div></div>
   </section>
 </div>
@@ -212,7 +237,7 @@ const statusWord = { done: "done", running: "running", pending: "next", needs_pl
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let state = { questions: [], tasks: [], selected: null, pages: [], watching: null, meta: null, events: [],
-  talk: { rev: 0, entries: new Map(), busy: false, up: null }, file: null };
+  talk: { rev: 0, entries: new Map(), busy: false, up: null, loaded: false }, file: null, art: null };
 
 // ---- side tabs ----
 function showTab(name) {
@@ -244,6 +269,13 @@ function entryHtml(e) {
         <button class="btn line-you" data-decide="${e.id}" data-action="skip">Skip</button>
         ${e.prefix ? `<button class="btn" data-decide="${e.id}" data-action="always" title="Run commands starting with this without asking">Always allow ${esc(e.prefix)}</button>` : ""}</div>
       <div class="q-why">Or type below to tell it what to do instead.</div>`}</div></div>`;
+  }
+  if (e.role === "artifact") {
+    const a = e.artifact || {}, on = state.art && state.art.id === a.id;
+    return `<div class="msg"><button class="art ${on ? "on" : ""}" data-art="${esc(a.id)}" data-version="${esc(a.version)}">
+      <span class="t">${esc(a.title || e.text)}</span>
+      <span class="meta"><span>${esc(artKind[a.kind] || a.kind)}</span>${a.version > 1 ? `<span>version ${esc(a.version)}</span>` : ""}${a.note ? `<span>${esc(a.note)}</span>` : ""}</span>
+      <span class="btn ai">Open</span></button></div>`;
   }
   if (e.role === "question") {
     const done = !!e.answered;
@@ -278,7 +310,11 @@ async function followTalk() {
     }
     if (r.rev < state.talk.rev) state.talk.entries.clear();  // the conversation restarted
     state.talk.up = true;
+    // Something the AI just made opens beside the conversation (what it made before you looked just has its card).
+    const made = state.talk.loaded ? (r.entries || []).filter((e) => e.role === "artifact" && !state.talk.entries.has(e.id)).pop() : null;
     for (const e of r.entries || []) state.talk.entries.set(e.id, e);
+    state.talk.loaded = true;
+    if (made && made.artifact) openArtifact(made.artifact.id, made.artifact.version);
     for (const id of [...state.talk.entries.keys()]) if (id < (r.first || 0)) state.talk.entries.delete(id);
     state.talk.rev = r.rev;
     state.talk.busy = !!r.busy;
@@ -353,6 +389,43 @@ function docText(t) {
   flush();
   return out.join("");
 }
+// ---- what the AI made for you, beside the conversation ----
+// A page or a drawing runs in a locked box: its own frame with no line to this page or the OS (sandboxed, so it
+// can't reach the Workspace's channel), and no network (the browser organ refuses every request from this tab that
+// isn't a local file or inline data; the rules below say the same to the page itself).
+const artKind = { html: "page", svg: "drawing", markdown: "write-up" };
+const ART_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; frame-src 'none'; form-action 'none'; base-uri 'none'";
+function artFrame(r) {
+  const head = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ART_CSP}">`;
+  const body = r.kind === "svg" ? `<style>html,body{margin:0;height:100%;display:grid;place-items:center;background:#fff}svg{max-width:100%;max-height:100%}</style>${r.content}` : r.content;
+  const f = document.createElement("iframe");
+  f.setAttribute("sandbox", "allow-scripts");
+  f.setAttribute("csp", ART_CSP);
+  f.setAttribute("referrerpolicy", "no-referrer");
+  f.title = r.title || "Made for you";
+  f.srcdoc = head + body;
+  return f;
+}
+async function openArtifact(id, version) {
+  const r = await talk({ op: "artifact", id, version });
+  if (!r.ok) { $("talkState").textContent = r.error || "couldn't open it"; return; }
+  state.art = { id: r.id, version: r.version };
+  $("artTab").hidden = false;
+  showTab("art");
+  $("artTitle").textContent = r.title;
+  $("artKind").textContent = artKind[r.kind] || r.kind;
+  $("artVersion").innerHTML = (r.notes || []).slice().reverse().map((n) => `<option value="${esc(n.n)}" ${n.n === r.version ? "selected" : ""}>version ${esc(n.n)}</option>`).join("");
+  $("artVersion").hidden = (r.notes || []).length < 2;
+  const note = (r.notes || []).find((n) => n.n === r.version);
+  $("artNote").textContent = [note && note.note, r.version < r.versions ? `An earlier version: the newest is ${r.versions}.` : ""].filter(Boolean).join(" ");
+  const box = $("artBox");
+  box.innerHTML = "";
+  if (r.kind === "markdown") { const d = document.createElement("div"); d.className = "doc"; d.innerHTML = `<div class="text">${docText(r.content)}</div>`; d.style.flex = "1"; box.appendChild(d); }
+  else box.appendChild(artFrame(r));
+  renderTalk();
+}
+function closeArtifact() { state.art = null; $("artTab").hidden = true; $("artBox").innerHTML = ""; showTab("doc"); renderTalk(); }
+
 async function openFile(path) {
   state.file = path;
   showTab("doc");
@@ -360,6 +433,7 @@ async function openFile(path) {
   document.querySelectorAll(".file").forEach((b) => b.classList.toggle("on", b.dataset.file === path));
   const r = await talk({ op: "open", path });
   if (!r.ok) { $("doc").innerHTML = `<div class="empty">${esc(r.error || "Couldn't open it.")}</div>`; return; }
+  if (r.artifact) { $("doc").innerHTML = `<div class="empty">${esc(r.name)} is something the AI made for you: it's open under Made for you.</div>`; return openArtifact(r.artifact.id, r.artifact.version); }
   const lab = r.labels || {};
   const labels = [["about", "About"], ["seen", "What's in it"], ["tags", "Tags"], ["made_by", "Made by"], ["why", "Why"], ["source", "From"], ["looked", "Looked at"]]
     .filter(([k]) => lab[k]).map(([k, n]) => `<div><b>${n}</b>${esc(k === "made_by" && lab[k] === "ai" ? "the AI" : lab[k])}</div>`).join("");
@@ -504,6 +578,8 @@ document.addEventListener("click", (e) => {
     const id = +d.dataset.decide, edit = document.querySelector(`[data-edit="${id}"]`);
     return decide(id, d.dataset.action, d.dataset.text ?? (d.dataset.action === "run" && edit ? edit.value : ""));
   }
+  const art = e.target.closest("[data-art]");
+  if (art) return openArtifact(art.dataset.art, +art.dataset.version || undefined);
   const f = e.target.closest("[data-file]");
   if (f) return openFile(f.dataset.file);
   const ab = e.target.closest("[data-about]");
@@ -527,6 +603,8 @@ $("composer").addEventListener("submit", (e) => { e.preventDefault(); send($("in
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send($("input").value); } });
 $("input").addEventListener("input", grow);
 $("stop").addEventListener("click", () => talk({ op: "stop" }));
+$("artClose").addEventListener("click", closeArtifact);
+$("artVersion").addEventListener("change", () => { if (state.art) openArtifact(state.art.id, +$("artVersion").value); });
 let findTimer;
 $("findQ").addEventListener("input", () => { clearTimeout(findTimer); findTimer = setTimeout(() => loadFiles($("findQ").value), 300); });
 $("findForm").addEventListener("submit", (e) => { e.preventDefault(); loadFiles($("findQ").value); });
@@ -563,11 +641,17 @@ const DEMO = {
       { id: 2, rev: 2, role: "work", text: "files find: red truck fuel\n  ~/Pictures/IMG_2041.jpg  about: A red truck at a fuel island at night\n  ~/Documents/March expenses.docx  made by the AI" },
       { id: 3, rev: 3, role: "ai", text: "Found it: **IMG_2041.jpg**, a red truck at a fuel island (looked at when you saved it on March 14). I'll add it under Fuel in `March expenses.docx`." },
       { id: 4, rev: 4, role: "work", text: "→ write ~/Documents/March expenses.docx\n  + Fuel, Mar 14: $612.40 (photo: IMG_2041.jpg)" },
+      { id: 6, rev: 5, role: "artifact", text: "Fuel by month", artifact: { id: "fuel-by-month", title: "Fuel by month", kind: "html", version: 2, note: "Added March" } },
       { id: 5, rev: 6, role: "confirm", kind: "write", text: "→ write ~/Documents/March expenses.docx\n  + Fuel, Mar 14: $612.40 (photo: IMG_2041.jpg)", editable: null, prefix: "", decided: "" }] },
     files: { ok: true, files: [
       { path: "/home/you/Documents/March expenses.docx", modified: "2026-12-17 09:12", labels: { about: "Truck expenses for March, by category", made_by: "ai" } },
       { path: "/home/you/Pictures/IMG_2041.jpg", modified: "2026-03-14 21:40", labels: { about: "A red truck at a fuel island at night", tags: "truck, fuel, night" } },
       { path: "/home/you/Videos/brake check.mp4", modified: "2026-12-02 07:05", labels: { about: "Walk-around brake check, driver side", tags: "truck, brakes" } }] },
+    artifact: { ok: true, id: "fuel-by-month", title: "Fuel by month", kind: "html", version: 2, versions: 2,
+      notes: [{ n: 1, note: "January and February" }, { n: 2, note: "Added March" }],
+      content: `<style>body{font:14px system-ui;margin:16px;color:#1d2733}.bar{height:22px;background:#2f9aa2;border-radius:3px;margin:4px 0;color:#fff;padding-left:6px;font-size:12px;line-height:22px}</style>
+<h3>Fuel by month</h3><div class="bar" style="width:62%">Jan $1,904</div><div class="bar" style="width:58%">Feb $1,780</div><div class="bar" style="width:66%">Mar $2,031</div>
+<p><button onclick="this.textContent='Total: $5,715'">Total</button></p>` },
     open: { ok: true, kind: "document", name: "March expenses.docx", path: "/home/you/Documents/March expenses.docx",
       labels: { about: "Truck expenses for March, by category", made_by: "ai", why: "You asked for March's expenses as a Word document" },
       text: "# March expenses\n# Fuel\nDate\tWhere\tAmount\nMar 3\tFuel stop, I-40\t$588.10\nMar 14\tFuel stop, I-81\t$612.40\n# Repairs\n- Brake chamber, driver side: $214.00" },

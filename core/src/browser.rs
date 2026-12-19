@@ -63,7 +63,7 @@ pub struct Cdp {
     alive: AtomicBool,
     #[allow(dead_code)]
     child: Mutex<Child>,
-    /// Who else wants Chromium's events (the Workspace bridge: page calls and screencast frames).
+    /// Who else wants Chromium's events (the Workspace bridge: page calls, screencast frames and its network guard).
     listeners: Mutex<Vec<mpsc::Sender<Value>>>,
 }
 
@@ -204,6 +204,11 @@ impl Cdp {
         if matches!(v["method"].as_str(), Some("Runtime.bindingCalled" | "Page.screencastFrame")) {
             self.listeners.lk().retain(|l| l.send(v.clone()).is_ok());
             return;
+        }
+        // The Workspace's network guard: paused requests and the frames inside it that run on their own. A paused
+        // request nobody hears waits forever, so these must reach the listeners too.
+        if matches!(v["method"].as_str(), Some("Fetch.requestPaused" | "Target.attachedToTarget" | "Target.detachedFromTarget")) {
+            self.listeners.lk().retain(|l| l.send(v.clone()).is_ok());
         }
         let p = &v["params"];
         let info = &p["targetInfo"];

@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import files, media, sysinfo, ui
+from . import artifacts, files, media, sysinfo, ui
 from .config import Config
 from .memory import Memory
 
@@ -504,6 +504,23 @@ TOOLS = [
           ["fact"]),
     _tool("system_state", "Get a fresh snapshot of the machine: OS, memory, disks, failed units, recent errors.",
           {}, []),
+    _tool("artifact",
+          "Make something for the human to look at or use, beside the conversation: a page or small app (html: one "
+          "whole page, with its styles and scripts inline), a drawing or chart (svg), or a write-up (markdown). It "
+          "shows up in the conversation as a card and opens beside it; you don't need to ask first. Use it when a "
+          "page would be clearer than your words: a comparison, a chart of their numbers, a calculator, a plan to "
+          "keep. A page runs in a locked box: no network (no fonts, scripts or pictures from the web: put everything "
+          "inline, pictures as data: addresses), no reach into their files or the OS. ops: make {title, kind, content, "
+          "note?}; update {id, content, note?, title?} (the next version: send the whole new content; the old "
+          "versions stay); read {id, version?}; list. Kept in ~/Artifacts, labelled as yours.",
+          {"op": {"type": "string", "enum": ["make", "update", "read", "list"]},
+           "title": {"type": "string", "description": "make: a short name the human will recognise."},
+           "kind": {"type": "string", "enum": list(artifacts.KINDS), "description": "make: html, svg or markdown."},
+           "content": {"type": "string", "description": "make, update: the whole artifact."},
+           "note": {"type": "string", "description": "make, update: one line on what this version is or changes."},
+           "id": {"type": "string", "description": "update, read: the artifact (from make or list)."},
+           "version": {"type": "integer", "description": "read: which version (default the newest)."}},
+          ["op"]),
 ]
 TOOLS.append(_tool("more", "Read another page of a long result (results longer than one page come as a summary and page 1).",
                    {"result": {"type": "string", "description": "e.g. r3"}, "page": {"type": "integer"}}, ["result", "page"]))
@@ -867,7 +884,8 @@ class Toolbox:
         tools = TOOLS + (CORE_TOOLS + IMAGE_TOOLS + BLENDER_TOOLS + CRAFT_TOOLS if self.core else []) + (BROWSER_TOOLS if self.browser else []) \
             + (SCREEN_TOOLS if self.screen and Path(self.screen.path).exists() else [])
         if self.mind:
-            tools = [t for t in tools if t["name"] not in ("write_file", "edit_file")]
+            # Behind the scenes there's nobody beside the conversation to show an artifact to.
+            tools = [t for t in tools if t["name"] not in ("write_file", "edit_file", "artifact")]
         return tools
 
     # -- dispatch --
@@ -1198,6 +1216,39 @@ class Toolbox:
         if count != 1:
             return f"Error: old_text occurs {count} times in {p}; it must occur exactly once."
         return self._write(p, text.replace(old_text, new_text, 1), why, "edit")
+
+    def t_artifact(self, op: str, **kw: Any) -> str:
+        """Artifacts: new files in ~/Artifacts only (each version a new file, never over one), so no approval is asked."""
+        try:
+            if op == "list":
+                found = artifacts.listing()
+                if not found:
+                    return "No artifacts yet."
+                return "\n".join(f"{a['id']}  {a['kind']}  v{a['version']}  {a['title']}" for a in found)
+            if op == "read":
+                r = artifacts.read(str(kw.get("id", "")), kw.get("version"))
+                notes = "; ".join(f"v{n['n']}: {n['note']}" for n in r["notes"] if n.get("note"))
+                return (f"{r['title']} ({r['kind']}, version {r['version']} of {r['versions']}){' — ' + notes if notes else ''}\n"
+                        f"{r['path']}\n\n{r['content']}")
+            why = str(kw.get("note", "") or "")
+            if op == "make":
+                a = artifacts.make(str(kw.get("title", "")), str(kw.get("kind", "")), kw.get("content", ""), why, why)
+            elif op == "update":
+                a = artifacts.update(str(kw.get("id", "")), kw.get("content", ""), why, why, str(kw.get("title", "") or ""))
+            else:
+                raise _Invalid(f"unknown op {op!r} (make, update, read, list)")
+        except artifacts.ArtifactError as e:
+            raise _Invalid(str(e)) from e
+        self.memory.log_action("artifact", a["path"], "made" if a["version"] == 1 else "updated", 0, why[:4000])
+        if self.core:
+            try:
+                self.core.request("event", kind="file.changed",
+                                  data={"path": a["path"], "by": "ai", "how": "artifact", "why": why[:200]})
+            except (OSError, ValueError):
+                pass
+        ui.artifact(a)
+        return (f"{'Made' if a['version'] == 1 else 'Updated'} artifact {a['id']} (version {a['version']}): it's showing "
+                f"beside the conversation. Kept at {a['path']}.")
 
     def t_files(self, op: str, **kw: Any) -> str:
         if op == "find":
