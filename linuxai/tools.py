@@ -1271,6 +1271,9 @@ class Toolbox:
         if not media.kind(p):
             return "Error: that isn't a photo, video or recording."
         if op == "tracks":
+            # Track titles, languages and the file's own tags come with the file, from whoever made it (outside
+            # review, Dec 19).
+            self.outside_seen = True
             try:
                 return media.describe_tracks(media.probe(p))
             except (ValueError, RuntimeError) as e:
