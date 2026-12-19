@@ -1578,6 +1578,9 @@ class Toolbox:
         r = self.screen.request(op, **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
+        if op in ("windows", "active"):
+            # Window titles carry what the apps show: a mail's subject, a page's title (outside review, Dec 19).
+            self.outside_seen = True
         if op == "windows":
             return "\n".join(f"- {w['window']} {w['app']}: {w['title']!r} (workspace {w['workspace']}, at {w['at']}, size {w['size']})"
                              for w in r.get("windows", [])) or "No windows open."
