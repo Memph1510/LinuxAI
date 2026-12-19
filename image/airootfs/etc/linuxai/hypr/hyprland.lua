@@ -35,3 +35,14 @@ set("binds", function ()
         hl.bind(mod .. " + " .. d, hl.dsp.focus({ direction = d }))
     end
 end)
+
+-- The human stays in charge of the AI's hands (the compositor organ counts these; the keys still reach the app).
+-- Esc twice within a second stops the AI's mouse and keyboard; one Esc or a click holds them while the human works.
+-- Super+Esc turns them back on (the AI's keyboard never presses Super).
+set("hands", function ()
+    hl.bind("Escape", hl.dsp.event("linuxai-esc"), { non_consuming = true })
+    for _, b in ipairs({ "mouse:272", "mouse:273", "mouse:274" }) do
+        hl.bind(b, hl.dsp.event("linuxai-touch"), { non_consuming = true })
+    end
+    hl.bind(mod .. " + Escape", hl.dsp.event("linuxai-resume"))
+end)
