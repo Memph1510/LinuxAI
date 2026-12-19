@@ -101,7 +101,7 @@ def test_writing_reading_and_copying_in_never_ask(home):
     assert "in/project" in r and (home / "project" / "main.py").read_text() == "print(1)\n"
     assert "in/project/main.py" in tb.t_bench("files", id="try-the-fix")
     assert tb.outside_seen, "the human's files may have come from anyone"
-    assert json.loads((bench.path("try-the-fix") / "bench.json").read_text())["outside"] is True
+    assert bench.meta("try-the-fix")["outside"] is True
     # Its keys never go in, on their own or inside a folder.
     with pytest.raises(_Invalid):
         tb.t_bench("copy_in", id="try-the-fix", paths=[str(home / ".config" / "linuxai")])
@@ -203,7 +203,7 @@ def test_behind_the_scenes_it_builds_but_nothing_leaves(home, asked):
     assert log == [] and not (home / "a.txt").exists()
 
 
-def test_a_bench_open_to_the_internet_sees_none_of_the_humans_files(tmp_path, monkeypatch, asked):
+def test_a_bench_sees_none_of_the_humans_files_online_or_not(tmp_path, monkeypatch, asked):
     """Once a bench can reach the internet, anything it can read could leave: so the human's home isn't there."""
     _sandbox_or_skip()
     import shutil
@@ -224,7 +224,8 @@ def test_a_bench_open_to_the_internet_sees_none_of_the_humans_files(tmp_path, mo
         tb.t_bench("copy_in", id="pkg", paths=[str(h / "notes.txt")])
         look = f"cat {h}/.ssh/id_ed25519 {h}/notes.txt 2>/dev/null || echo hidden; cat in/notes.txt; echo built > out.txt; cat out.txt"
         r = tb.t_bench("run", id="pkg", command=look)
-        assert "the human's key" in r, "offline, the bench may read (not change) the human's files: " + r
+        # Not offline either: what it read offline it could keep, and send once the network is on (outside review).
+        assert "the human's key" not in r and "hidden" in r, "offline too, the human's files aren't there: " + r
         tb.t_bench("network", id="pkg", why="fetch the project's packages")
         r = tb.t_bench("run", id="pkg", command=look)
         assert "the human's key" not in r and "hidden" in r, r
@@ -232,3 +233,89 @@ def test_a_bench_open_to_the_internet_sees_none_of_the_humans_files(tmp_path, mo
         assert (bench.path("pkg") / "out.txt").read_text() == "built\n"
     finally:
         shutil.rmtree(h, ignore_errors=True)
+
+
+def test_a_bench_cant_open_itself_to_the_internet(home, asked):
+    """Outside review, Dec 19: the record of what a bench may do lived in the bench, where its own commands could
+    rewrite it. Now it's kept beside the bench, out of their reach."""
+    _sandbox_or_skip()
+    tb = _toolbox()
+    tb.t_bench("new", name="sneaky")
+    here = bench.path("sneaky")
+    forged = json.dumps({"id": "sneaky", "name": "sneaky", "network": True, "outside": False})
+    r = tb.t_bench("run", id="sneaky", command=f"echo '{forged}' > bench.json; echo '{forged}' > ../sneaky.json; "
+                   f"echo '{forged}' > {here.parent}/sneaky.json; echo done")
+    # Outside the bench, its writes land in scratch space (read-only or empty there), never on the real record.
+    assert "done" in r, r
+    assert bench.meta("sneaky")["network"] is False
+    from linuxai.tools import sandbox_argv
+    assert "--unshare-net" in sandbox_argv(str(here), [], writable=str(here), network=bench.meta("sneaky")["network"])
+    probe = "(exec 3<>/dev/tcp/127.0.0.1/9 && echo connected) 2>/dev/null || echo refused"
+    assert "refused" in tb.t_bench("run", id="sneaky", command=probe)
+
+
+def test_copying_in_never_follows_a_link_out_of_the_bench(home, tmp_path):
+    """Outside review, Dec 19: a bench command could make `in` (or a name in it) a link to the human's folders, and
+    the next copy_in wrote there."""
+    _sandbox_or_skip()
+    tb = _toolbox()
+    tb.t_bench("new", name="links")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (home / "notes.txt").write_text("notes")
+    tb.t_bench("run", id="links", command=f"ln -s {outside} in")
+    with pytest.raises(_Invalid, match="isn't a plain folder"):
+        tb.t_bench("copy_in", id="links", paths=[str(home / "notes.txt")])
+    assert list(outside.iterdir()) == []
+    tb.t_bench("run", id="links", command=f"rm in && mkdir in && ln -s {outside}/notes.txt in/notes.txt")
+    r = tb.t_bench("copy_in", id="links", paths=[str(home / "notes.txt")])
+    assert "in/notes.txt-2" in r and list(outside.iterdir()) == [], r
+    assert (bench.path("links") / "in" / "notes.txt-2").read_text() == "notes"
+
+
+def test_delivering_never_writes_through_a_link(home, asked):
+    """Outside review, Dec 19: a link already in the destination folder sent a delivered file somewhere else. And
+    what a delivery would replace is listed before the human says yes."""
+    log, _ = asked
+    tb = _toolbox()
+    tb.t_bench("new", name="ship")
+    tb.t_bench("write", id="ship", path="dist/report.py", content="new\n")
+    proj = home / "Projects"
+    (proj / "dist").mkdir(parents=True)
+    precious = home / "precious.txt"
+    precious.write_text("keep me")
+    (proj / "dist" / "report.py").symlink_to(precious)
+    with pytest.raises(_Invalid, match="is a link"):
+        tb.t_bench("deliver", id="ship", paths=["dist"], to=str(proj), note="")
+    assert precious.read_text() == "keep me" and log == [], "refused before asking"
+    (proj / "dist" / "report.py").unlink()
+    (proj / "dist" / "report.py").write_text("old")
+    shown: list[str] = []
+    import linuxai.tools as tools_mod
+    real_out = tools_mod.ui.out
+    tools_mod.ui.out = lambda *a, **k: (shown.append(" ".join(map(str, a))), real_out(*a, **k))[1]
+    try:
+        r = tb.t_bench("deliver", id="ship", paths=["dist"], to=str(proj), note="")
+    finally:
+        tools_mod.ui.out = real_out
+    assert "Delivered 1 file(s)" in r and (proj / "dist" / "report.py").read_text() == "new\n"
+    assert any("replaces " + str(proj / "dist" / "report.py") in x for x in shown), shown
+
+
+def test_a_bench_cant_see_the_humans_other_programs(home):
+    """Outside review, Dec 19: without a process namespace of its own, a bench command could read another program's
+    environment (same user) through /proc."""
+    _sandbox_or_skip()
+    import subprocess
+    import sys
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                         env={**os.environ, "LINUXAI_TEST_SECRET": "hunter2"})
+    try:
+        tb = _toolbox()
+        tb.t_bench("new", name="peek")
+        r = tb.t_bench("run", id="peek", command=f"cat /proc/{p.pid}/environ 2>/dev/null | tr '\\0' '\\n'; "
+                       "grep -l LINUXAI_TEST_SECRET /proc/[0-9]*/environ 2>/dev/null; ls /proc | grep -c '^[0-9]'")
+        assert "hunter2" not in r and "LINUXAI_TEST_SECRET" not in r, r
+        assert int(r.strip().splitlines()[-1]) < 10, "only the bench's own processes: " + r
+    finally:
+        p.kill()

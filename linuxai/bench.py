@@ -7,9 +7,14 @@ LinuxAI's sockets and secrets hidden, no way to gain privileges), with one diffe
 writable. So it can write code, install a project's own dependencies into the bench, build, run the tests and try
 again, without asking, because nothing it does there can touch the human's files, the system or the network.
 
-What leaves the bench goes through the toolbox (tools.py): the network, which the human turns on per bench (and a
-bench with the network sees none of the human's files: their home is empty there), and delivering a finished
-result into the human's own folders, which the human approves like any other write.
+What leaves the bench goes through the toolbox (tools.py): the network, which the human turns on per bench, and
+delivering a finished result into the human's own folders, which the human approves like any other write. A bench's
+commands never see the human's files (their home is empty there, network or not): what a bench needs from them
+comes in by copy_in, so nothing it gathered quietly while offline can leave once the network is on.
+
+Each bench's record (its name, whether the human opened it to the internet, whether it holds outside things) is
+kept beside the bench, not in it: the bench's own commands can change anything inside their folder, so nothing
+there is trusted to say what the bench is allowed to do (outside review, Dec 19).
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -44,23 +50,30 @@ def _slug(name: str) -> str:
     return s or "bench"
 
 
+def _record(bid: str) -> Path:
+    """Where a bench's record lives: beside the bench, in the benches' own folder, which no bench command can write."""
+    return root() / f"{bid}.json"
+
+
 def path(bid: str) -> Path:
     if not isinstance(bid, str) or not _ID.match(bid):
         raise BenchError("id must be a bench id from new or list (lowercase letters, digits and dashes)")
     p = root() / bid
-    if not (p / META).is_file():
+    if not _record(bid).is_file() or p.is_symlink() or not p.is_dir():
         raise BenchError(f"there's no bench {bid!r}; see list, or make one with new")
     return p
 
 
 def meta(bid: str) -> dict[str, Any]:
-    return json.loads((path(bid) / META).read_text())
+    path(bid)
+    return json.loads(_record(bid).read_text())
 
 
 def _save(bid: str, m: dict[str, Any]) -> None:
-    p = path(bid) / META
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(m, indent=1))
+    p = _record(bid)
+    fd, tmp = tempfile.mkstemp(prefix=f".{bid}.", suffix=".tmp", dir=p.parent)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(m, indent=1))
     os.replace(tmp, p)
 
 
@@ -88,7 +101,7 @@ def new(name: str, why: str = "") -> dict[str, Any]:
             bid = f"{base}-{n}"
     m = {"id": bid, "name": name.strip()[:120], "why": (why or "")[:500], "made": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
          "network": False, "outside": False}
-    (r / bid / META).write_text(json.dumps(m, indent=1))
+    _save(bid, m)
     return {**m, "path": str(r / bid)}
 
 
@@ -106,7 +119,7 @@ def inside(bid: str, rel: Any) -> Path:
     if real == base or not real.is_relative_to(base):
         raise BenchError(f"{rel} isn't inside bench {bid}; benches only hold their own files")
     if real == base / META:
-        raise BenchError(f"{META} is the bench's own record")
+        raise BenchError(f"{META} is a name kept for the bench's record; use another")
     return real
 
 
@@ -152,8 +165,6 @@ def tree(bid: str, limit: int = 300) -> list[tuple[str, int]]:
         dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", "__pycache__", ".venv", "target"))
         for n in sorted(names):
             full = Path(dirpath) / n
-            if full == base / META:
-                continue
             try:
                 out.append((str(full.relative_to(base)), full.lstat().st_size))
             except OSError:
@@ -168,9 +179,10 @@ def listing() -> list[dict[str, Any]]:
     if not r.is_dir():
         return []
     found = []
-    for d in r.iterdir():
+    for rec in r.glob("*.json"):
+        bid = rec.stem
         try:
-            found.append({**json.loads((d / META).read_text()), "path": str(d)})
+            found.append({**meta(bid), "path": str(path(bid))})
         except (OSError, ValueError):
             continue
     return sorted(found, key=lambda m: m.get("made", ""), reverse=True)
@@ -178,3 +190,4 @@ def listing() -> list[dict[str, Any]]:
 
 def drop(bid: str) -> None:
     shutil.rmtree(path(bid))
+    _record(bid).unlink(missing_ok=True)

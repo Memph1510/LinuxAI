@@ -10,6 +10,7 @@ Trust model (the human is the guardrail):
 from __future__ import annotations
 
 import base64
+import contextlib
 import difflib
 import hashlib
 import json
@@ -17,7 +18,9 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -170,15 +173,21 @@ def sandbox_argv(cwd: str, hide: list[str], writable: str | None = None, network
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
-    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    # A bench gets its own process namespace, with a /proc of its own: its commands see and signal only what they
+    # started, never the human's other programs (their environments, open files and working folders), and nothing
+    # they start outlives the run (outside review, Dec 19). Read-only commands outside a bench keep the real /proc,
+    # so `ps` and the like still show the machine.
+    args = [bwrap, *(["--unshare-pid"] if writable else []), "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp",
             *([] if network else ["--unshare-net"]),
             "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv",
             "--setenv", "PATH", SANDBOX_PATH, "--setenv", "HOME", writable or str(Path.home()), "--setenv", "TERM", "dumb",
             "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8")]
-    if network:
-        # A bench the human opened to the internet could send anything it can read anywhere, so it sees none of the
-        # human's own files: their home (and anyone's), removable drives, mounts and shared scratch space are empty
-        # here. The bench itself is bound back in below; what it needs from the human comes in by copy_in.
+    if writable:
+        # A bench sees none of the human's own files, offline or not: their home (and anyone's), removable drives,
+        # mounts and shared scratch space are empty here. A bench opened to the internet could send anything it can
+        # read, and one that read them offline could have kept copies for later (outside review, Dec 19). The bench
+        # itself is bound back in below; what it needs from the human comes in by copy_in.
         for d in dict.fromkeys(("/home", "/root", "/mnt", "/media", "/run/media", "/run/user", "/srv", "/var/tmp",
                                 str(Path.home()))):
             if Path(d).is_dir():
@@ -203,6 +212,14 @@ def sandbox_argv(cwd: str, hide: list[str], writable: str | None = None, network
     if here:
         args += ["--chdir", cwd]
     return args + ["--"]
+
+
+def _copy_new_file(src: Path, dest: Path) -> None:
+    """Copy a file to a path that must not exist yet, never through a link there (O_EXCL with O_NOFOLLOW)."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with open(src, "rb") as fin, os.fdopen(fd, "wb") as fout:
+        shutil.copyfileobj(fin, fout)
+    shutil.copystat(src, dest, follow_symlinks=False)
 
 
 def sandbox_ready() -> tuple[bool, str]:
@@ -1354,10 +1371,23 @@ class Toolbox:
         return any(real == Path(h).resolve() or real.is_relative_to(Path(h).resolve())
                    for h in sandbox_hidden(self.config.mail_dir) if h)
 
+    @staticmethod
+    def _real_folder_in(base: Path, rel: str) -> Path:
+        """A folder of the bench's own, made if missing, refused if it's a link (a bench command could have pointed it
+        anywhere, and copying through it would write outside the bench: outside review, Dec 19)."""
+        p = base / rel
+        try:
+            p.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or p.resolve() != base.resolve() / rel:
+            raise _Invalid(f"{rel} in the bench isn't a plain folder (a link?); remove it and copy in again")
+        return p
+
     def _bench_copy_in(self, bid: str, paths: Any) -> str:
         base = bench.path(bid)
-        dest_root = base / "in"
-        dest_root.mkdir(exist_ok=True)
+        dest_root = self._real_folder_in(base, "in")
         done, skipped = [], []
         for raw in self._paths_arg(paths):
             src = self._path(raw)
@@ -1370,7 +1400,7 @@ class Toolbox:
                 raise _Invalid(f"{src} is too big for the bench (4 GB in all)")
             dest = dest_root / src.name
             n = 1
-            while dest.exists():
+            while os.path.lexists(dest):  # a dangling link counts as taken: copying onto it would follow it
                 n += 1
                 dest = dest_root / f"{src.name}-{n}"
 
@@ -1382,10 +1412,14 @@ class Toolbox:
             if src.is_dir():
                 shutil.copytree(src, dest, symlinks=True, ignore=keep_out, ignore_dangling_symlinks=True)
             else:
-                shutil.copy2(src, dest)
+                _copy_new_file(src, dest)
             if not is_own_path(src, self._own()):
                 self.outside_seen = True  # a file that may have come from anyone (review M1)
                 bench.update(bid, outside=True)
+            # Kept in the bench's record (which its commands can't change), so opening it to the internet later says
+            # what of the human's it holds.
+            m = bench.meta(bid)
+            bench.update(bid, copied_in=[*(m.get("copied_in") or []), str(src)][-200:])
             done.append(f"{src} → {dest.relative_to(base)}")
             self.memory.log_action("bench", str(src), "copied in", 0, str(dest))
         note = f"\nLeft out (LinuxAI's keys, raw email, sockets, its benches): {len(skipped)} item(s)." if skipped else ""
@@ -1442,6 +1476,10 @@ class Toolbox:
         ui.out(f"\n{cyan_arrow()} {ui.bold('let bench ' + bid + ' reach the internet')}  ({m['name']})")
         ui.out(ui.dim("  Its commands could then download, and send what they can read, anywhere."
                       + (f"  Why: {why}" if why else "")))
+        brought = [str(x) for x in m.get("copied_in") or []]
+        if brought:
+            ui.out(ui.dim(f"  It holds {len(brought)} thing(s) copied in from your folders, which it could send too: "
+                          + ", ".join(brought[:5]) + (" …" if len(brought) > 5 else "")))
         d = self._gate("bench network", auto_ok=False)
         if d.action != "run":
             self.memory.log_action("bench", bid, "network declined:" + d.text, None, why)
@@ -1465,33 +1503,40 @@ class Toolbox:
             raise _Invalid("to must be a folder of the human's, in their home")
         if real.exists() and not real.is_dir():
             raise _Invalid(f"{dest} is a file; to must be a folder")
-        lines = []
-        for s in srcs:
-            target = real / s.name
-            what = "new" if not target.exists() else ("merges into the folder there" if s.is_dir() and target.is_dir()
-                                                       else "replaces what's there")
-            lines.append(f"  {s.relative_to(base)} → {target}  ({what})")
+        plan, links = self._delivery_plan(base, srcs, real)
+        if not plan:
+            raise _Invalid("there are no files to deliver there (links in a bench aren't delivered)")
+        replaced = [t for _, t in plan if t.exists()]
         ui.out(f"\n{cyan_arrow()} {ui.bold('deliver from bench ' + bid)}" + (f": {note}" if note else ""))
-        for line in lines:
-            ui.out(line)
+        for s in srcs:
+            ui.out(f"  {s.relative_to(base)} → {real / s.name}")
+        ui.out(f"  {len(plan) - len(replaced)} new file(s), {len(replaced)} replaced")
+        for t in replaced[:20]:
+            ui.out(f"    replaces {t}")
+        if len(replaced) > 20:
+            ui.out(f"    … and {len(replaced) - 20} more")
+        if links:
+            ui.out(ui.dim(f"  {len(links)} link(s) in the bench aren't delivered"))
         d = self._gate("deliver", auto_ok=False)
         if d.action != "run":
             self.memory.log_action("bench", f"{bid} → {real}", "declined:" + d.text, None, note)
             return self._declined(d)
-        real.mkdir(parents=True, exist_ok=True)
+        # Checked again now that the human has answered: nothing on the way may have become a link since.
+        plan, _ = self._delivery_plan(base, srcs, real)
         written: list[Path] = []
-        for s in srcs:
-            target = real / s.name
-            if s.is_dir():
-                if target.exists() and not target.is_dir():
-                    target.unlink()
-                shutil.copytree(s, target, symlinks=True, dirs_exist_ok=True)
-                written += [f for f in target.rglob("*") if f.is_file() and not f.is_symlink()]
-            else:
-                if target.is_dir():
-                    raise _Invalid(f"{target} is a folder; deliver {s.name} somewhere else")
-                shutil.copy2(s, target)
-                written.append(target)
+        for src, target in plan:
+            self._make_folders(real, target.parent)
+            fd, tmp = tempfile.mkstemp(prefix=".linuxai-", dir=target.parent)
+            try:
+                with open(src, "rb") as fin, os.fdopen(fd, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                shutil.copystat(src, tmp)
+                os.replace(tmp, target)  # replaces the name itself, never what a link there would point to
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            written.append(target)
         for f in written[:2000]:
             files.mark_written(f, why=note or f"from bench {bid}")
         if self.core:
@@ -1503,6 +1548,59 @@ class Toolbox:
                     pass
         self.memory.log_action("bench", f"{bid} → {real}", "delivered", 0, note)
         return f"Delivered {len(written)} file(s) from bench {bid} to {real}."
+
+    @staticmethod
+    def _no_links_between(top: Path, p: Path) -> None:
+        """Every part of p below top that exists must be the real thing, not a link (a link there would send the
+        write somewhere the human didn't approve: outside review, Dec 19)."""
+        cur = top
+        for part in p.relative_to(top).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise _Invalid(f"{cur} is a link; delivering through it could write somewhere else. Remove it or "
+                               f"deliver to another folder")
+
+    def _delivery_plan(self, base: Path, srcs: list[Path], real: Path) -> tuple[list[tuple[Path, Path]], list[Path]]:
+        """Each bench file and where it lands, every landing place checked before anything is asked or written."""
+        plan: list[tuple[Path, Path]] = []
+        links: list[Path] = []
+        for s in srcs:
+            if s.is_symlink():
+                links.append(s)
+                continue
+            pairs = [(s, real / s.name)] if not s.is_dir() else []
+            if s.is_dir():
+                for dirpath, dirs, names in os.walk(s):
+                    for x in [*dirs, *names]:
+                        if (Path(dirpath) / x).is_symlink():
+                            links.append(Path(dirpath) / x)
+                    dirs[:] = [x for x in dirs if not (Path(dirpath) / x).is_symlink()]
+                    for n in names:
+                        f = Path(dirpath) / n
+                        if not f.is_symlink() and f.is_file():
+                            pairs.append((f, real / s.name / f.relative_to(s)))
+            for src, target in pairs:
+                self._no_links_between(real, target)
+                if target.is_dir():
+                    raise _Invalid(f"{target} is a folder; deliver {src.name} somewhere else")
+                for parent in [*target.relative_to(real).parents][:-1]:
+                    q = real / parent
+                    if q.exists() and not q.is_dir():
+                        raise _Invalid(f"{q} is a file where a folder would go; deliver somewhere else")
+            plan += pairs
+        return plan, links
+
+    def _make_folders(self, top: Path, folder: Path) -> None:
+        cur = top
+        cur.mkdir(parents=True, exist_ok=True)
+        for part in folder.relative_to(top).parts:
+            cur = cur / part
+            try:
+                cur.mkdir()
+            except FileExistsError:
+                pass
+            if cur.is_symlink() or not cur.is_dir():
+                raise _Invalid(f"{cur} isn't a plain folder; stopped delivering")
 
     def t_files(self, op: str, **kw: Any) -> str:
         if op == "find":

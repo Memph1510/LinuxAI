@@ -23,14 +23,16 @@ The `bench` tool:
 | `drop {id}` / `list` | throw a bench away / see them | no |
 
 Inside a bench nothing needs asking, because nothing done there can reach your files, the system or the network.
-What leaves a bench asks you first, like any other write: you see each file, where it goes, and whether it's new or
-replaces something. What it delivers is labelled as made by the AI, with its note (docs/FILES.md).
+What leaves a bench asks you first, like any other write: you see where it goes, how many files are new, and each
+file it would replace. Nothing is delivered through a link in the destination (a link there would send the file
+somewhere you didn't approve), and links inside the bench aren't delivered at all. What it delivers is labelled as made by the AI, with its note (docs/FILES.md).
 
 ## Where benches are
 
 `~/.local/share/linuxai/bench/<name>/` (or `$XDG_DATA_HOME/linuxai/bench`), each folder readable only by you, with
-a `bench.json` record: its name, why, when it was made, whether it may reach the internet, and whether it holds
-anything from outside (your files or the internet).
+a record beside it (`<name>.json`, not inside the bench, where the bench's own commands could rewrite it): its name,
+why, when it was made, whether it may reach the internet, whether it holds anything from outside (your files or the
+internet), and what was copied in from your folders.
 
 ## What a bench's commands can and can't do
 
@@ -38,16 +40,21 @@ They run in the same bubblewrap sandbox as the AI's other unasked commands (tool
 writable:
 
 - the bench folder is writable, and is HOME there, so a project's tools keep their caches in it;
-- everything else is read-only: the system and your files can be read, never changed;
+- everything else is read-only: the system can be read, never changed;
 - `/tmp` is a fresh empty space for each command;
 - LinuxAI's sockets, the session's sockets, LinuxAI's keys and raw email are hidden, as for every sandboxed command;
-- no network, unless you opened that bench to it. A bench you opened to the internet no longer sees your files at
-  all: your home folder (and every home), removable drives, mounts and shared scratch space are empty there, so
-  nothing of yours can leave through it. What it needs from you goes in with `copy_in`, which you can see;
+- none of your files, network or not: your home folder (and every home), removable drives, mounts and shared
+  scratch space are empty there. Offline matters too: a bench that could read them offline could keep copies and send
+  them once you open it to the internet. What it needs from you goes in with `copy_in`, which you can see, and when
+  you're asked to open a bench to the internet you're told what of yours it holds;
+- no network, unless you opened that bench to it;
+- its own processes only: a process namespace and `/proc` of its own, so it can't read your other programs'
+  environments or open files, or signal them, and nothing it starts outlives the run;
 - no way to gain privileges (no-new-privs: sudo can't work);
 - stopped after its timeout (600 seconds by default, at most an hour).
 
-`copy_in` leaves out the same things: LinuxAI's keys, raw email, sockets, and the benches themselves.
+`copy_in` leaves out the same things: LinuxAI's keys, raw email, sockets, and the benches themselves. It copies only
+into a real `in/` folder of the bench, never through a link a bench command left there.
 
 Behind the scenes (no conversation), the AI can still use a bench, but nothing leaves one: no network and no
 delivering, since there's nobody to say yes. It tells you instead.
@@ -63,8 +70,10 @@ never taken as instructions.
 `tests/test_bench.py`: a bench is its own private folder; nothing is written outside it, by a path or a link;
 writing, reading and copying in never ask, and LinuxAI's keys never go in; its commands change only the bench (your
 file and the system stay as they were, sockets hidden, no network); a long run is stopped; the internet is your
-call, per bench, and really is off until you say yes; a bench open to the internet can't read your home folder,
-though what you copied in stays; delivering asks and labels what it brings, only into your own
+call, per bench, and really is off until you say yes; a bench can't read your home folder, online or not,
+though what you copied in stays; a bench can't open itself to the internet by rewriting its record; copying in never
+follows a link out of the bench; delivering never writes through a link and lists what it replaces; a bench can't
+see your other programs; delivering asks and labels what it brings, only into your own
 folders and only from the bench; behind the scenes it builds but nothing leaves. The sandbox tests run where
 bubblewrap works (CI's test job installs it); elsewhere they're skipped.
 
