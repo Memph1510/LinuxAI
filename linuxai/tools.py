@@ -1864,6 +1864,11 @@ class Toolbox:
         args = {k: v for k, v in kw.items() if v is not None and k in ("window", "app", "x", "y", "w", "h")}
         if op == "look" and not (question or "").strip():
             return "Error: look needs a question (what you want to know about that area)."
+        if op == "look":
+            from . import media
+            if media.look_mode() == "off":
+                return ("Refused: the human has turned looks off (LINUXAI_LOOK=off), so no area goes to the looking "
+                        "model. read still works on this machine.")
         r = self.screen.request("shot", **args)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
