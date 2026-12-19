@@ -41,7 +41,9 @@ writable:
 - everything else is read-only: the system and your files can be read, never changed;
 - `/tmp` is a fresh empty space for each command;
 - LinuxAI's sockets, the session's sockets, LinuxAI's keys and raw email are hidden, as for every sandboxed command;
-- no network, unless you opened that bench to it;
+- no network, unless you opened that bench to it. A bench you opened to the internet no longer sees your files at
+  all: your home folder (and every home), removable drives, mounts and shared scratch space are empty there, so
+  nothing of yours can leave through it. What it needs from you goes in with `copy_in`, which you can see;
 - no way to gain privileges (no-new-privs: sudo can't work);
 - stopped after its timeout (600 seconds by default, at most an hour).
 
@@ -61,7 +63,8 @@ never taken as instructions.
 `tests/test_bench.py`: a bench is its own private folder; nothing is written outside it, by a path or a link;
 writing, reading and copying in never ask, and LinuxAI's keys never go in; its commands change only the bench (your
 file and the system stay as they were, sockets hidden, no network); a long run is stopped; the internet is your
-call, per bench, and really is off until you say yes; delivering asks and labels what it brings, only into your own
+call, per bench, and really is off until you say yes; a bench open to the internet can't read your home folder,
+though what you copied in stays; delivering asks and labels what it brings, only into your own
 folders and only from the bench; behind the scenes it builds but nothing leaves. The sandbox tests run where
 bubblewrap works (CI's test job installs it); elsewhere they're skipped.
 

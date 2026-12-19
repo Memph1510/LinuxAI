@@ -201,3 +201,34 @@ def test_behind_the_scenes_it_builds_but_nothing_leaves(home, asked):
     assert "can't be opened" in tb.t_bench("network", id="quiet")
     assert "nothing leaves" in tb.t_bench("deliver", id="quiet", paths=["a.txt"], to=str(home), note="")
     assert log == [] and not (home / "a.txt").exists()
+
+
+def test_a_bench_open_to_the_internet_sees_none_of_the_humans_files(tmp_path, monkeypatch, asked):
+    """Once a bench can reach the internet, anything it can read could leave: so the human's home isn't there."""
+    _sandbox_or_skip()
+    import shutil
+    import tempfile
+    from pathlib import Path
+    # A home outside /tmp (the sandbox's /tmp is always empty, so a home there would prove nothing).
+    h = Path(tempfile.mkdtemp(prefix="bench-home-", dir=Path(__file__).resolve().parent))
+    try:
+        monkeypatch.setenv("HOME", str(h))
+        monkeypatch.setenv("LINUXAI_HOME", str(tmp_path / "lx"))
+        monkeypatch.delenv("LINUXAI_BENCH_DIR", raising=False)
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+        (h / ".ssh").mkdir()
+        (h / ".ssh" / "id_ed25519").write_text("the human's key")
+        (h / "notes.txt").write_text("the human's notes")
+        tb = _toolbox()
+        tb.t_bench("new", name="pkg")
+        tb.t_bench("copy_in", id="pkg", paths=[str(h / "notes.txt")])
+        look = f"cat {h}/.ssh/id_ed25519 {h}/notes.txt 2>/dev/null || echo hidden; cat in/notes.txt; echo built > out.txt; cat out.txt"
+        r = tb.t_bench("run", id="pkg", command=look)
+        assert "the human's key" in r, "offline, the bench may read (not change) the human's files: " + r
+        tb.t_bench("network", id="pkg", why="fetch the project's packages")
+        r = tb.t_bench("run", id="pkg", command=look)
+        assert "the human's key" not in r and "hidden" in r, r
+        assert r.count("the human's notes") == 1 and "built" in r, "what was copied in, and the bench's own work, stay: " + r
+        assert (bench.path("pkg") / "out.txt").read_text() == "built\n"
+    finally:
+        shutil.rmtree(h, ignore_errors=True)

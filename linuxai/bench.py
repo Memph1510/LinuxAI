@@ -7,8 +7,9 @@ LinuxAI's sockets and secrets hidden, no way to gain privileges), with one diffe
 writable. So it can write code, install a project's own dependencies into the bench, build, run the tests and try
 again, without asking, because nothing it does there can touch the human's files, the system or the network.
 
-What leaves the bench goes through the toolbox (tools.py): the network, which the human turns on per bench, and
-delivering a finished result into the human's own folders, which the human approves like any other write.
+What leaves the bench goes through the toolbox (tools.py): the network, which the human turns on per bench (and a
+bench with the network sees none of the human's files: their home is empty there), and delivering a finished
+result into the human's own folders, which the human approves like any other write.
 """
 
 from __future__ import annotations

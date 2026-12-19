@@ -175,6 +175,14 @@ def sandbox_argv(cwd: str, hide: list[str], writable: str | None = None, network
             "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv",
             "--setenv", "PATH", SANDBOX_PATH, "--setenv", "HOME", writable or str(Path.home()), "--setenv", "TERM", "dumb",
             "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8")]
+    if network:
+        # A bench the human opened to the internet could send anything it can read anywhere, so it sees none of the
+        # human's own files: their home (and anyone's), removable drives, mounts and shared scratch space are empty
+        # here. The bench itself is bound back in below; what it needs from the human comes in by copy_in.
+        for d in dict.fromkeys(("/home", "/root", "/mnt", "/media", "/run/media", "/run/user", "/srv", "/var/tmp",
+                                str(Path.home()))):
+            if Path(d).is_dir():
+                args += ["--tmpfs", d]
     here = Path(cwd).is_dir()
     # /tmp is a fresh, empty scratch space (the real one holds sockets, e.g. the X display, and a read-only mount
     # doesn't stop connecting to a socket). A working folder inside it is shown, read-only. Hidden paths come after,
