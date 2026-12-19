@@ -20,6 +20,8 @@ pub const HOLD_SECS: f64 = 3.0;
 /// Our own Esc or click comes back as an event from Hyprland's bind. Each one we press takes back exactly one event
 /// heard within this long; any more are the human's.
 const ECHO_SECS: f64 = 0.35;
+/// The buttons Hyprland's "touch" bind listens to (hyprland.lua: mouse:272, 273, 274).
+const ECHOED_BUTTONS: [u32; 3] = [0x110, 0x111, 0x112];
 /// How far the pointer may be from where the AI left it before it counts as the human moving it (pixels).
 pub const MOVED_PX: f64 = 3.0;
 
@@ -139,8 +141,15 @@ pub fn text_strokes(text: &str) -> Result<Vec<Stroke>, String> {
 
 /// Where a key sits on a US keyboard (xkb keycodes). Hyprland matches its key bindings by keycode against the
 /// human's own layout, not the AI keyboard's keymap: a key the AI types on keycode 9 reads to Hyprland as Escape,
-/// which is the human's stop key. So each key goes where a US keyboard has that same key (Escape only on Escape,
-/// Super+e still on e), and every other character goes on a key that only types a character.
+/// which is the human's stop key. So each key goes where a US keyboard has that same key (Super+e still on e), and
+/// every other character goes on a key that only types a character.
+///
+/// Escape is the one exception: the AI's Escape goes on keycode 202 (F24, a key no keyboard here has and nothing
+/// binds), so the app still gets Escape from the AI's keymap but Hyprland's stop bind never fires for it. Only the
+/// human's own Esc reaches the stop key, with nothing to tell apart (outside review, Dec 19: the AI's echo could
+/// swallow one of the human's two Escs).
+pub const AI_ESCAPE_CODE: u32 = 202;
+
 fn us_code(sym: u32) -> Option<u32> {
     const ROWS: [(&str, u32); 4] = [("1234567890-=", 10), ("qwertyuiop[]", 24), ("asdfghjkl;'`", 38), ("zxcvbnm,./", 52)];
     if let Some(c) = char::from_u32(sym).filter(|_| sym < 0x80) {
@@ -156,7 +165,7 @@ fn us_code(sym: u32) -> Option<u32> {
         };
     }
     Some(match sym {
-        ESCAPE => 9,
+        ESCAPE => AI_ESCAPE_CODE,
         0xff08 => 22,  // BackSpace
         0xff09 => 23,  // Tab
         0xff0d => 36,  // Return
@@ -274,9 +283,8 @@ pub struct Guard {
     pub stopped: Option<(f64, String)>,
     held_until: f64,
     why_held: String,
-    /// The AI's own presses still to come back, each with the time it stops waiting (one echo each: one press of ours
-    /// never hides the human's).
-    esc_echoes: Vec<f64>,
+    /// The AI's own clicks still to come back, each with the time it stops waiting (one echo each: one press of ours
+    /// never hides the human's). Escape has none: the AI's Escape never reaches the stop bind.
     click_echoes: Vec<f64>,
     kill: KillSwitch,
     /// Where the AI left the pointer, while it drives (to notice the human moving it).
@@ -300,7 +308,6 @@ impl Guard {
     /// The human pressed Esc, clicked, or asked to resume (Hyprland binds: "esc", "touch", "resume").
     pub fn human(&mut self, what: &str, t: f64) -> Heard {
         match what {
-            "esc" if take_echo(&mut self.esc_echoes, t) => Heard::Nothing,
             "touch" if take_echo(&mut self.click_echoes, t) => Heard::Nothing,
             "esc" => {
                 if self.kill.on_escape(t) {
@@ -358,13 +365,15 @@ impl Guard {
         Ok(())
     }
 
-    /// We're about to press Esc, or a mouse button: Hyprland's bind will echo that one press back.
-    pub fn ours(&mut self, esc: bool, click: bool, t: f64) {
-        if esc {
-            self.esc_echoes.retain(|until| *until > t);
-            self.esc_echoes.push(t + ECHO_SECS);
-        }
-        if click {
+    /// The AI is about to press a key, move the pointer or let go of a button: nothing of Hyprland's echoes back.
+    pub fn touched(&mut self, t: f64) {
+        self.last_input = t;
+    }
+
+    /// We're about to press mouse button `b`. Hyprland binds only left, right and middle, so only those echo back; a
+    /// back or forward press leaves nothing waiting that could hide the human's next click (outside review, Dec 19).
+    pub fn ours_click(&mut self, b: u32, t: f64) {
+        if ECHOED_BUTTONS.contains(&b) {
             self.click_echoes.retain(|until| *until > t);
             self.click_echoes.push(t + ECHO_SECS);
         }
@@ -681,7 +690,10 @@ mod tests {
                 assert!(!c.contains(&bad), "a modifier's keycode {bad} used: {c:?}");
             }
         }
-        assert_eq!(codes(&[ESCAPE]).unwrap(), vec![9]);
+        assert_eq!(codes(&[ESCAPE]).unwrap(), vec![AI_ESCAPE_CODE], "the AI's Escape never on the stop key either");
+        let k = keymap(&[ESCAPE]).unwrap();
+        assert!(k.contains("<K0> = 202;") && k.contains("key <K0> {[ 0xff1b ]};"), "the app still gets Escape: {k}");
+        assert!(k.contains("maximum = 203;"), "{k}");
         assert_eq!(codes(&[0xff0d, 0x65]).unwrap(), vec![36, 26], "Return on Return, e on e");
     }
 
@@ -721,40 +733,39 @@ mod tests {
     }
 
     #[test]
-    fn the_ais_own_esc_and_clicks_are_not_the_humans() {
+    fn the_ais_own_clicks_are_not_the_humans() {
         let mut g = Guard::default();
-        g.ours(true, false, 50.0);
-        assert_eq!(g.human("esc", 50.1), Heard::Nothing);
-        g.ours(true, false, 50.15);
-        assert_eq!(g.human("esc", 50.2), Heard::Nothing, "its own Esc twice doesn't stop it either");
-        assert_eq!(g.human("touch", 50.2), Heard::Held, "a click right then is the human's (the AI pressed no button)");
-        g.ours(false, true, 60.0);
+        g.ours_click(0x110, 60.0);
         assert_eq!(g.human("touch", 60.1), Heard::Nothing);
         assert_eq!(g.human("esc", 60.1), Heard::Held, "the human's Esc while the AI clicks counts");
+        // An echo that never came stops waiting; one click of ours hides one event, not the next.
+        let mut g = Guard::default();
+        g.ours_click(0x111, 90.0);
+        assert_eq!(g.human("touch", 90.05), Heard::Nothing);
+        assert_eq!(g.human("touch", 90.1), Heard::Held);
+        g.ours_click(0x112, 95.0);
+        assert_eq!(g.human("touch", 96.0), Heard::Held, "too late to be ours");
     }
 
     #[test]
-    fn the_ais_own_esc_never_hides_the_humans_esc_twice() {
-        // The AI presses Esc again and again; the human presses it twice in between. Each press of the AI's takes
-        // back one event only, so the human's two still stop the hands.
+    fn every_esc_heard_is_the_humans() {
+        // The AI's Escape sits on a key no bind uses, so nothing is waiting to be taken back: the human's two Escs
+        // stop the hands however often the AI presses Esc (outside review, Dec 19).
         let mut g = Guard::default();
-        g.ours(true, false, 70.0);
-        assert_eq!(g.human("esc", 70.05), Heard::Nothing, "the AI's own");
-        g.ours(true, false, 70.2);
-        assert_eq!(g.human("esc", 70.25), Heard::Nothing, "the AI's own");
-        assert_eq!(g.human("esc", 70.3), Heard::Held, "the human's, though the AI pressed Esc just before");
-        g.ours(true, false, 70.4);
-        assert_eq!(g.human("esc", 70.45), Heard::Nothing, "the AI's own");
-        assert_eq!(g.human("esc", 70.5), Heard::Stopped, "the human's second within a second");
-        // An echo that never came stops waiting: it doesn't swallow a later Esc.
+        for t in [70.0, 70.2, 70.4] {
+            g.touched(t);
+        }
+        assert_eq!(g.human("esc", 70.3), Heard::Held);
+        assert_eq!(g.human("esc", 70.5), Heard::Stopped);
+    }
+
+    #[test]
+    fn back_and_forward_clicks_leave_nothing_to_hide_the_humans_click() {
+        // Hyprland binds only left, right and middle: a back press of the AI's never echoes, so it mustn't wait for one.
         let mut g = Guard::default();
-        g.ours(true, false, 80.0);
-        assert_eq!(g.human("esc", 81.0), Heard::Held);
-        // The same for clicks.
-        let mut g = Guard::default();
-        g.ours(false, true, 90.0);
-        assert_eq!(g.human("touch", 90.05), Heard::Nothing);
-        assert_eq!(g.human("touch", 90.1), Heard::Held, "one click of the AI's hides one event, not the next");
+        g.ours_click(button("back").unwrap(), 40.0);
+        g.ours_click(button("forward").unwrap(), 40.05);
+        assert_eq!(g.human("touch", 40.1), Heard::Held, "the human's click right after counts");
     }
 
     #[test]
@@ -768,7 +779,7 @@ mod tests {
     #[test]
     fn moving_the_mouse_takes_it_back() {
         let mut g = Guard::default();
-        g.ours(false, false, 10.0);
+        g.touched(10.0);
         g.expected = Some((100.0, 100.0));
         g.moved_at = 10.0;
         assert!(!g.pointer_seen(400.0, 400.0, 10.1), "right after the AI moved it, Hyprland may not have caught up");

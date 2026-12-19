@@ -570,8 +570,13 @@ def due(roots: list[Path], settled: float = 15.0, scan: int = 20_000, can_look: 
     changing (a download or a copy still in progress is left for the next pass)."""
     now = time.time()
     out = []
-    for p in files._walk([r for r in roots if r.is_dir()], scan):
+    real = [r.resolve() for r in roots if r.is_dir()]
+    for p in files._walk(real, scan):
         if not kind(p) or p.name.lower().endswith(PARTIAL) or ".linuxai-" in p.name:
+            continue
+        # Only files that are really in the folders the human chose: a link out of them (to ~/.ssh, say, or another
+        # account's files) is never read, sent for a look or rewritten (outside review, Dec 19).
+        if p.is_symlink() or not any(p.resolve().is_relative_to(r) for r in real):
             continue
         try:
             st = p.stat()
