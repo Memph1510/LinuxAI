@@ -542,9 +542,23 @@ pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, nove
             }
         }
     }
+    if ai && has_effects {
+        // A separate checker looked at this plan (ACC: builder and reviewer) and something it raised is still open:
+        // the human sees it with the plan, even where they've said the AI may do this kind of thing on its own.
+        let open = second_look_concerns(plan);
+        if !open.is_empty() {
+            r.review.push(format!("a separate check of the plan raised: {}", open.join("; ")));
+        }
+    }
     r.needs_approval = ai && (uncovered || !r.review.is_empty());
     r.ok = r.errors.is_empty();
     r
+}
+
+/// What a separate check of the plan raised and the author didn't settle (set by the harness, not the author).
+fn second_look_concerns(plan: &Value) -> Vec<String> {
+    plan["second_look"]["concerns"].as_array().into_iter().flatten()
+        .filter_map(|c| c.as_str().map(str::trim).filter(|c| !c.is_empty()).map(String::from)).take(5).collect()
 }
 
 /// Event kinds that carry what other people wrote.
@@ -861,6 +875,13 @@ fn request_approval(exec: &mut Exec, report: &Report, ctx: &Ctx) {
             q.push_str("\nBased on outside information:");
             for f in &report.outside_facts {
                 q.push_str(&format!("\n• {}", describe_fact(f)));
+            }
+        }
+        let raised = second_look_concerns(&exec.plan);
+        if !raised.is_empty() {
+            q.push_str("\nA separate check of this plan raised:");
+            for c in &raised {
+                q.push_str(&format!("\n• {c}"));
             }
         }
         q.push_str("\nOK?");

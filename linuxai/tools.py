@@ -640,7 +640,9 @@ CORE_TOOLS = [
           "points, or that change a lot at once are held for the human.",
           {"category": {"type": "string"},
            "edits": {"type": "array", "items": {"type": "object"},
-                     "description": "[{op: add, section, text, evidence?} | {op: revise, id, text, evidence?} | {op: retire, id}]"},
+                     "description": "[{op: add, section, text, evidence?} | {op: revise, id, text, evidence?, wrong?} | {op: retire, id, wrong?}]. "
+                                    "wrong: {why, evidence} when the point proved wrong (not just outdated): it's kept "
+                                    "with its rebuttal so it isn't learned again"},
            "reason": {"type": "string"},
            "validation": {"type": "array", "items": {"type": "object"},
                           "description": "[{case: id, verdict: same|better|worse, note}]"}},
@@ -933,6 +935,10 @@ class Toolbox:
         # What this conversation has already seen (a file, a command's output, a page), so looking again returns only
         # what changed. Cleared with the conversation: a difference only means something next to what it changed from.
         self._seen: dict[str, str] = {}
+        # A separate checker, set by the Agent (ACC: builder and reviewer): given a plan that rests on outside
+        # information and the facts it cites, it returns what it sees wrong. None checks nothing.
+        self.checker: Callable[[dict, list], list] | None = None
+        self._checked_back: set[str] = set()  # plans already sent back once with the checker's concerns
         self._seen_key: str | None = None
         self._want_full = False
 
@@ -979,6 +985,7 @@ class Toolbox:
     # -- looking again: only what changed --
     def forget_seen(self) -> None:
         self._seen.clear()
+        self._checked_back.clear()
 
     def _since_seen(self, out: Any) -> Any:
         key, self._seen_key = self._seen_key, None
@@ -1874,10 +1881,43 @@ class Toolbox:
     def _label(self, plan: dict) -> dict:
         return {**plan, "taint": "outside"} if self.outside_seen else plan
 
+    def _second_look(self, plan: dict) -> dict | str:
+        """A plan that rests on outside information and would change something gets a separate check before it goes
+        (ACC: builder and reviewer). The checker didn't write the plan and never sees the outside text itself, only
+        the plan and the facts it cites. What it raises goes back to the author once; whatever is still raised on the
+        next try goes to the human with the plan. Returns the plan to submit, or what to tell the author."""
+        plan = {k: v for k, v in plan.items() if k != "second_look"}  # only the harness writes this
+        if not self.checker or plan.get("taint") != "outside":
+            return plan
+        r = self._core("check", plan=plan, source="ai")
+        effects = (r.get("report") or {}).get("effects") or []
+        if not r.get("ok") or not any(e.get("effect") != "internal" for e in effects):
+            return plan  # the core's own errors come first; a plan that changes nothing needs no second look
+        facts = []
+        for fid in (plan.get("reasoning") or {}).get("facts") or []:
+            got = self._core("object", id=fid) if isinstance(fid, str) else {}
+            if got.get("ok"):
+                facts.append(got["object"])
+        try:
+            concerns = [str(c).strip() for c in self.checker(plan, facts) or [] if str(c).strip()][:5]
+        except Exception as e:  # noqa: BLE001 - a check that couldn't run is itself something to raise
+            concerns = [f"a second look couldn't be done ({e})"]
+        name = str(plan.get("plan", ""))
+        if concerns and name not in self._checked_back:
+            self._checked_back.add(name)
+            ui.out(ui.yellow(f"\n  ? a separate check of plan '{name}' raised {len(concerns)} point(s)"))
+            return ("A separate check of this plan raised:\n- " + "\n- ".join(concerns) + "\nFix what holds up and "
+                    "submit again. Anything still raised then goes to the human with the plan.")
+        if concerns:
+            plan["second_look"] = {"concerns": concerns}
+        return plan
+
     def t_submit_plan(self, plan: Any) -> str:
         if not isinstance(plan, dict):
             raise _Invalid("plan must be an object")
-        plan = self._label(plan)
+        plan = self._second_look(self._label(plan))
+        if isinstance(plan, str):
+            return plan
         r = self._core("submit", plan=plan, source="ai")
         if not r.get("ok"):
             errs = r.get("report", {}).get("errors") or [r.get("error", "rejected")]
@@ -1939,7 +1979,11 @@ class Toolbox:
                            "waiting_on_human": [t["id"] + " " + t["title"] for t in r.get("waiting_on_human", [])]})
 
     def t_plan_task(self, task_id: str, plan: Any) -> str:
-        r = self._core("task_plan", task=task_id, plan=self._label(plan) if isinstance(plan, dict) else plan)
+        if isinstance(plan, dict):
+            plan = self._second_look(self._label(plan))
+            if isinstance(plan, str):
+                return plan
+        r = self._core("task_plan", task=task_id, plan=plan)
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
         tree = r["tree"]
@@ -1959,7 +2003,8 @@ class Toolbox:
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
         chain = r.get("chain") or []
-        return "\n\n".join(f"=== {p['category']} ===\n{p['text']}" for p in chain) or f"No playbook yet for {category}."
+        from .mind import render_playbooks
+        return render_playbooks(chain) or f"No playbook yet for {category}."
 
     def t_edit_playbook(self, category: str, edits: Any, reason: str, validation: Any = None) -> str:
         r = self._core("playbook_edit", category=category, edits=edits if isinstance(edits, list) else [],
