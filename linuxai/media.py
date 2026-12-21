@@ -591,10 +591,15 @@ def due(roots: list[Path], settled: float = 15.0, scan: int = 20_000, can_look: 
     return out
 
 
-def look_mode() -> str:
+def look_mode(watcher: bool = False) -> str:
     """off: the looker does nothing. local (the default): transcripts only, made on this machine; nothing is sent.
-    on: the human has said photos and videos in the watched folders may go to the model for a look."""
-    raw = os.environ.get("LINUXAI_LOOK", "local").strip().lower()
+    on: the human has said photos and videos in the watched folders may go to the model for a look.
+
+    On a dedicated machine (docs/DEDICATED.md) looks the AI takes in a conversation are on unless LINUXAI_LOOK says
+    otherwise, as in the Claude app; the folder watcher (watcher=True) still waits for LINUXAI_LOOK=on."""
+    from .config import dedicated
+    default = "on" if dedicated() and not watcher else "local"
+    raw = os.environ.get("LINUXAI_LOOK", default).strip().lower()
     if raw in ("off", "0", "no", "false"):
         return "off"
     return "on" if raw in ("on", "1", "yes", "true") else "local"
@@ -604,7 +609,7 @@ def watch_once(core: Any = None, client: Any = None, model: str = "", daily: int
     """One pass over the watched folders. Transcripts are made on this machine whatever happens. A look sends the
     photo, or a video's frames and the start of its transcript, to a model: only once the human has turned looks on
     (LINUXAI_LOOK=on), with an API key, and under the daily limit. Returns how many files were understood."""
-    mode = look_mode()
+    mode = look_mode(watcher=True)
     if mode == "off":
         return 0
     daily = int(os.environ.get("LINUXAI_LOOK_DAILY", "300")) if daily is None else daily

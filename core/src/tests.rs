@@ -2029,3 +2029,58 @@ fn finished_work_leaves_a_note_the_next_plan_gets() {
     assert_eq!(all.len(), 2, "{all:?}");
     assert_eq!(all[1]["human_answers"][0]["answer"], "Atlanta", "{:?}", all[1]);
 }
+
+#[test]
+fn dedicated_machine_runs_local_plans_on_its_own() {
+    // docs/DEDICATED.md: on a machine that holds nothing personal, the AI's Local plans run without an OK, and a second
+    // look is shown with the plan instead of holding it. What speaks for the human or rests on outside information
+    // still asks.
+    let mem = Memory::in_memory();
+    let sure = json!({"confidence": 0.95, "consequences": ["the fan gets quieter"], "outcomes": [{"if": "it's too slow", "then": "set it back"}]});
+    let unsure = json!({"confidence": 0.4, "consequences": ["the fan gets quieter"], "outcomes": [{"if": "it's too slow", "then": "set it back"}],
+                        "unknowns": ["whether the battery profile exists here"]});
+    let local = |assess: &Value| json!({"plan": "quiet", "assess": assess, "steps": [
+        {"do": "set", "what": "power.profile", "to": "power-saver"},
+        {"do": "run", "program": "make", "args": ["build"]}]});
+    // Elsewhere, both wait for the human.
+    assert!(engine::check_on(&local(&sure), &mem, "ai", 0.8, None, false).needs_approval);
+    // Dedicated: they run, even with a second look raised; the look stays in the report for the human to see.
+    let r = engine::check_on(&local(&sure), &mem, "ai", 0.8, None, true);
+    assert!(r.ok && !r.needs_approval, "{:?}", r.errors);
+    let r = engine::check_on(&local(&unsure), &mem, "ai", 0.8, Some("a first-time situation"), false);
+    assert!(r.needs_approval);
+    let mut first = local(&unsure);
+    first["assess"]["research"] = json!(["read the power docs"]);
+    let r = engine::check_on(&first, &mem, "ai", 0.8, Some("a first-time situation"), true);
+    assert!(!r.needs_approval && r.review.len() == 3, "{:?}", r.review);
+    // A human's own plan never asked and still doesn't.
+    assert!(!engine::check_on(&local(&sure), &mem, "human", 0.8, None, true).needs_approval);
+    // Still asked on a dedicated machine: answering an invite, turning on a rule, sending, and anything resting on
+    // outside information.
+    for step in [json!({"do": "answer_invite", "id": "inv1", "answer": "accept"}),
+                 json!({"do": "enable_rule", "name": "night fan"}),
+                 json!({"do": "send_email", "to": "dana@example.com", "subject": "hi", "text": "hello"})] {
+        let plan = json!({"plan": "p", "assess": sure, "steps": [step.clone()]});
+        assert!(engine::check_on(&plan, &mem, "ai", 0.8, None, true).needs_approval, "{step}");
+    }
+    let mut outside = local(&sure);
+    outside["taint"] = json!("outside");
+    outside["reasoning"] = json!({"facts": []});
+    let r = engine::check_on(&outside, &mem, "ai", 0.8, None, true);
+    assert!(r.outside && r.needs_approval);
+    let waits = json!({"plan": "after Dana", "assess": sure, "steps": [
+        {"wait": "message.received", "max": "1d"}, {"do": "set", "what": "power.profile", "to": "power-saver"}]});
+    assert!(engine::check_on(&waits, &mem, "ai", 0.8, None, true).needs_approval);
+    // A mixed plan: the Local step is covered, the send still holds the whole plan, second look included.
+    let mixed = json!({"plan": "m", "assess": unsure, "steps": [
+        {"do": "set", "what": "power.profile", "to": "power-saver"},
+        {"do": "send_email", "to": "dana@example.com", "subject": "hi", "text": "hello"}]});
+    let r = engine::check_on(&mixed, &mem, "ai", 0.8, None, true);
+    assert!(r.needs_approval);
+    assert_eq!(r.effects.iter().filter(|e| e["covered"] == false).count(), 1);
+    // What the separate checker raised (PR 49) still holds a plan on a dedicated machine.
+    let mut checked = local(&sure);
+    checked["second_look"] = json!({"concerns": ["the rate in the plan doesn't match the email"]});
+    let r = engine::check_on(&checked, &mem, "ai", 0.8, None, true);
+    assert!(r.needs_approval, "{:?}", r.review);
+}
