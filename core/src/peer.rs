@@ -106,7 +106,7 @@ pub fn is_organ(peer: Option<u32>) -> bool {
 /// Records only the core and its organs write (`store` refuses them too), and the fields that say where a record came
 /// from or what the human said. Everyone else (the AI, from any account) stores ordinary records and outside facts.
 pub const SYSTEM_TYPES: &[&str] = &["agreement", "habit", "job", "thread", "message", "sent_message", "system", "correspondent",
-                                    "work_note", "training_review"];
+                                    "work_note", "handoff", "training_review"];
 pub const PROVENANCE: &[&str] = &["source", "trust", "superseded_by", "corrects", "confirmed_by_human", "reliability", "checks", "by"];
 /// Fields that say who stands behind a record beyond `by`: a rating relayed from the human, or made while reading
 /// outside information. The AI's tools set them for what happened in a conversation; a plan's `store` step speaks for
