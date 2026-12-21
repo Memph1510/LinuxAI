@@ -222,6 +222,7 @@ impl Core {
             return json!({"ok": false, "error": "say why the playbook is changing (reason)"});
         }
         let active = self.mem.pb_entries(cat, true);
+        let mistakes = self.mistakes(cat);
         let mut errors = Vec::new();
         let (mut n_change, mut touches_human) = (0usize, false);
         for (i, e) in edits.iter().enumerate() {
@@ -234,6 +235,15 @@ impl Core {
                     } else if let Some(dup) = active.iter().find(|x| similarity(x["text"].as_str().unwrap_or(""), text) >= 0.8) {
                         errors.push(format!("edit {i}: already covered by {} (\"{}\"): revise it or give feedback instead",
                                             dup["id"].as_str().unwrap_or(""), dup["text"].as_str().unwrap_or("")));
+                    } else if let Some(m) = mistakes.iter().find(|m| similarity(m["text"].as_str().unwrap_or(""), text) >= 0.8) {
+                        // A lesson already found wrong comes back only with evidence the rebuttal didn't weigh.
+                        let seen: Vec<&Value> = m["evidence"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+                        let new_evidence = e["evidence"].as_array().map(|a| a.iter().any(|x| !seen.contains(&x))).unwrap_or(false);
+                        if !new_evidence {
+                            errors.push(format!("edit {i}: this was found wrong before (\"{}\": {}). Bring it back only with new \
+                                                 evidence that the rebuttal didn't weigh", m["text"].as_str().unwrap_or(""),
+                                                m["why"].as_str().unwrap_or("")));
+                        }
                     }
                 }
                 "revise" | "retire" => {
@@ -245,6 +255,12 @@ impl Core {
                             touches_human |= x["by"] == "human";
                             if op == "revise" && text.is_empty() {
                                 errors.push(format!("edit {i}: revise needs the new text"));
+                            }
+                            if let Some(w) = e.get("wrong").filter(|w| !w.is_null()) {
+                                let has_evidence = w["evidence"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+                                if w["why"].as_str().unwrap_or("").trim().is_empty() || !has_evidence {
+                                    errors.push(format!("edit {i}: wrong needs why it was wrong and the evidence that showed it"));
+                                }
                             }
                         }
                     }
@@ -323,12 +339,24 @@ impl Core {
                 op => {
                     let id = e["id"].as_str().unwrap_or("");
                     let Some(mut x) = self.mem.pb_entry(id) else { continue };
+                    // Found wrong (not just outdated): the old point is kept with what disproved it, so it isn't
+                    // learned again (ACC: a mistake kept with its rebuttal, not deleted).
+                    let wrong = e.get("wrong").filter(|w| !w.is_null()).map(|w| json!({"text": x["text"], "why": w["why"],
+                        "evidence": w["evidence"], "at": t, "by": by}));
                     if op == "revise" {
                         x["previous"] = x["text"].clone();
                         x["text"] = json!(e["text"].as_str().unwrap_or("").trim());
                         let mut ev = x["evidence"].as_array().cloned().unwrap_or_default();
                         ev.extend(evidence.as_array().cloned().unwrap_or_default());
                         x["evidence"] = json!(ev);
+                        if let Some(w) = wrong {
+                            let mut d = x["disproven"].as_array().cloned().unwrap_or_default();
+                            d.push(w);
+                            x["disproven"] = json!(d);
+                        }
+                    } else if let Some(w) = wrong {
+                        x["status"] = json!("disproven");
+                        x["rebuttal"] = w;
                     } else {
                         x["status"] = json!("retired");
                     }
@@ -364,6 +392,19 @@ impl Core {
                        "opts": ["yes", "no"], "why": "Only you change which model does which job.", "as": "answer"}]});
         let r = self.submit(&plan, "ai");
         json!({"proposal": pid, "plan_id": r["result"]["plan_id"]})
+    }
+
+    /// Lessons of a category that were found wrong, each with what disproved it: retired points and earlier
+    /// versions of revised ones.
+    pub fn mistakes(&self, cat: &str) -> Vec<Value> {
+        let mut out = vec![];
+        for e in self.mem.pb_entries(cat, false) {
+            if e["status"] == "disproven" && e["rebuttal"].is_object() {
+                out.push(e["rebuttal"].clone());
+            }
+            out.extend(e["disproven"].as_array().cloned().unwrap_or_default());
+        }
+        out
     }
 
     /// After a task: which playbook points helped or hurt. Points that keep hurting get flagged.

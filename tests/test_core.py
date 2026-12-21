@@ -1318,6 +1318,17 @@ def test_the_mind_spends_thinking_by_level(env):
     assert len(turns) == 1 and "read_facts" in turns[0][2]
 
 
+def test_lessons_found_wrong_are_shown_with_the_playbooks():
+    """ACC: a mistake is kept with its rebuttal, so the AI sees what was already found wrong and doesn't relearn it."""
+    from linuxai.mind import render_playbooks
+    text = render_playbooks([{"category": "freight", "text": "# Freight\n- Floor $2.60"},
+                             {"category": "freight/negotiate", "text": "",
+                              "mistakes": [{"text": "Brokers always pay detention", "why": "Hollis refused it in Memphis"}]}])
+    assert "=== freight ===\n# Freight" in text
+    assert "Found wrong before" in text and "Brokers always pay detention (why: Hollis refused it in Memphis)" in text
+    assert render_playbooks([]) == ""
+
+
 def test_open_exchanges_are_in_the_ais_context(env, live_core):
     """A negotiation's state is kept in one place and shown to the AI, so a reply is understood without rereading."""
     from linuxai.agent import Agent
@@ -1656,3 +1667,68 @@ def test_blender_renders_without_a_denoiser_it_lacks(monkeypatch):
     with pytest.raises(RuntimeError):
         lb.render("/tmp/x.png")  # (the stand-in only renders undenoised)
     assert lb.denoiser_missing(scene) is False
+
+
+def test_the_mind_looks_back_over_recent_work_at_quiet_times():
+    """ACC's check-in, Hermes's periodic review: notes the core kept on finished work are looked over now and then, at
+    low effort, only when there are enough new ones and nothing else is waiting; they're marked once the turn completes.
+    The next plan in a category gets the notes with its brief."""
+    from linuxai.mind import Mind
+    turns, marked = [], []
+
+    class FakeAgent:
+        config = NS(effort="high")
+        toolbox = NS(outside_seen=False)
+        ok = True
+        last_error, last_error_transient = None, False
+
+        def reset(self):
+            pass
+
+        def turn(self, text):
+            turns.append((text, self.config.effort, self.toolbox.outside_seen))
+            return self.ok
+
+    notes = [{"id": f"obj:work_note/{i}", "title": f"job {i}", "broke": ["Send: unknown verb haggle"]} for i in range(2)]
+
+    class FakeCore:
+        def request(self, op, **kw):
+            if op == "work_notes":
+                return {"ok": True, "notes": [n for n in notes if n["id"] not in marked]}
+            if op == "work_notes_reviewed":
+                marked.extend(kw["ids"])
+            return {"ok": True, "found": [], "chain": []}
+
+    now = {"t": 0.0}
+    agent = FakeAgent()
+    mind = Mind(agent, FakeCore(), strategy="ladder", clock=lambda: now["t"], batch_secs=600)
+    mind.tick()
+    assert turns == [], "not before the first interval"
+    now["t"] = mind.review_secs + 1
+    mind.tick()
+    assert turns == [], "two notes aren't worth a turn"
+    notes.append({"id": "obj:work_note/2", "title": "job 2", "trust": "outside"})
+    mind.tick()
+    assert turns == [], "and it waits for the next interval"
+    # Something else waiting comes first.
+    now["t"] += mind.review_secs + 1
+    mind.on_event({"kind": "task.done", "data": {"task": "t9", "title": "x", "parent": None}})
+    assert turns == [] and mind.reflect_queue
+    mind.flush()
+    turns.clear()
+    mind.tick()
+    assert len(turns) == 1 and turns[0][1] == "low" and "job 0" in turns[0][0] and "job 2" in turns[0][0]
+    assert turns[0][2] is True, "a note from outside information keeps its label"
+    assert sorted(marked) == sorted(n["id"] for n in notes)
+    # A failed turn leaves them unreviewed for next time.
+    notes.extend({"id": f"obj:work_note/{i}", "title": f"job {i}"} for i in range(3, 6))
+    agent.ok = False
+    now["t"] += mind.review_secs + 1
+    mind.tick()
+    assert len(turns) == 2 and len(marked) == 3
+    # A task that needs a plan gets the notes in its brief.
+    agent.ok = True
+    mind.on_event({"kind": "task.needs_plan", "data": {"task": "t1", "title": "Send the mileage report", "category": "office",
+                                                       "playbooks": [], "notes": [{"title": "Send the fuel report",
+                                                                                  "broke": ["Send: unknown verb haggle"]}]}})
+    assert "Notes on earlier work like this" in turns[-1][0] and "unknown verb haggle" in turns[-1][0]
