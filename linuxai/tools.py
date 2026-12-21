@@ -640,7 +640,9 @@ CORE_TOOLS = [
           "points, or that change a lot at once are held for the human.",
           {"category": {"type": "string"},
            "edits": {"type": "array", "items": {"type": "object"},
-                     "description": "[{op: add, section, text, evidence?} | {op: revise, id, text, evidence?} | {op: retire, id}]"},
+                     "description": "[{op: add, section, text, evidence?} | {op: revise, id, text, evidence?, wrong?} | {op: retire, id, wrong?}]. "
+                                    "wrong: {why, evidence} when the point proved wrong (not just outdated): it's kept "
+                                    "with its rebuttal so it isn't learned again"},
            "reason": {"type": "string"},
            "validation": {"type": "array", "items": {"type": "object"},
                           "description": "[{case: id, verdict: same|better|worse, note}]"}},
@@ -1959,7 +1961,8 @@ class Toolbox:
         if not r.get("ok"):
             return f"Error: {r.get('error')}"
         chain = r.get("chain") or []
-        return "\n\n".join(f"=== {p['category']} ===\n{p['text']}" for p in chain) or f"No playbook yet for {category}."
+        from .mind import render_playbooks
+        return render_playbooks(chain) or f"No playbook yet for {category}."
 
     def t_edit_playbook(self, category: str, edits: Any, reason: str, validation: Any = None) -> str:
         r = self._core("playbook_edit", category=category, edits=edits if isinstance(edits, list) else [],

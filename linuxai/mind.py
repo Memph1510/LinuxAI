@@ -72,6 +72,18 @@ def agreement_lines(checked: list[dict]) -> str:
     return " ".join(out)
 
 
+def render_playbooks(chain: list[dict] | None) -> str:
+    """Playbooks as the AI reads them, broadest first, each with the lessons already found wrong in it."""
+    out = []
+    for p in chain or []:
+        text = f"=== {p['category']} ===\n{p.get('text') or ''}".rstrip()
+        if p.get("mistakes"):
+            text += ("\nFound wrong before (don't learn these again unless new evidence says otherwise):\n"
+                     + "\n".join(f"- {m.get('text')} (why: {m.get('why')})" for m in p["mistakes"]))
+        out.append(text)
+    return "\n\n".join(out)
+
+
 class Mind:
     def __init__(self, agent: Any, core: Any, strategy: str | None = None, clock: Callable[[], float] = time.time,
                  batch_secs: float | None = None, state: Path | str | None = None):
@@ -233,7 +245,7 @@ class Mind:
     def _playbooks(self, category: str | None) -> str:
         r = self.core.request("playbook", category=category or "general")
         chain = r.get("chain") or []
-        return "\n\n".join(f"=== {p['category']} ===\n{p['text']}" for p in chain) or "(no playbook yet)"
+        return render_playbooks(chain) or "(no playbook yet)"
 
     def _cases(self, category: str | None, last: int = 5) -> str:
         if not category:
@@ -273,7 +285,7 @@ class Mind:
 
     # ---- work the human asked for -------------------------------------------------------------------
     def plan_task(self, d: dict) -> None:
-        books = "\n\n".join(f"=== {p['category']} ===\n{p['text']}" for p in d.get("playbooks") or []) or "(no playbook yet)"
+        books = render_playbooks(d.get("playbooks")) or "(no playbook yet)"
         cases = "" if self.strategy == "full" else f"Similar past cases: {self._cases(d.get('category'))}\n\n"
         self._run(f"[system] Task {d.get('task')} needs a plan: {d.get('title')}\n"
                   f"Category: {d.get('category')}\nContext: {json.dumps(d.get('context') or {})}\n"
@@ -306,7 +318,8 @@ class Mind:
                          f"  error: {d.get('error')}\n  steps: {json.dumps(tree, default=str)[:2500]}")
         self._run("[system] Finished work to learn from (bookkeeping, nothing to do for the human):\n" + "\n".join(parts)
                   + "\n\nFor each: record the case (record_case) and give feedback on the playbook points you relied on "
-                    "(playbook_feedback). Edit a playbook only if something new was learned (small edits). Be brief.",
+                    "(playbook_feedback). Edit a playbook only if something new was learned (small edits). If a point "
+                    "proved wrong, revise or retire it with wrong: {why, evidence} so it isn't learned again. Be brief.",
                   effort="low")
 
     # ---- pages being watched ------------------------------------------------------------------------

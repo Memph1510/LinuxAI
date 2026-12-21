@@ -821,6 +821,48 @@ fn changing_much_of_a_playbook_at_once_is_held() {
 }
 
 #[test]
+fn a_lesson_found_wrong_is_kept_with_its_rebuttal_and_not_learned_again() {
+    let (c, _, dir) = core_with_playbooks();
+    pb_edit(&c, json!([{"op": "add", "section": "How I decide", "text": "Brokers always pay detention after two hours."},
+                      {"op": "add", "section": "How I decide", "text": "Floor is $2.40/mi loaded."}]), json!([]), "ai");
+    let entries = c.handle(&json!({"op": "playbook_entries", "category": "freight/negotiate"}))["entries"].clone();
+    let (detention, floor) = (entries[0]["id"].as_str().unwrap().to_string(), entries[1]["id"].as_str().unwrap().to_string());
+    // Saying it was wrong needs why and what showed it.
+    let r = pb_edit(&c, json!([{"op": "retire", "id": detention, "wrong": {"why": "Hollis didn't"}}]), json!([]), "ai");
+    assert!(r["errors"][0].as_str().unwrap().contains("evidence"), "{r}");
+    let r = pb_edit(&c, json!([{"op": "retire", "id": detention,
+                               "wrong": {"why": "Hollis refused detention on the Memphis load", "evidence": ["obj:case/memphis"]}}]), json!([]), "ai");
+    assert_eq!(r["applied"], true, "{r}");
+    assert!(!pb_file(&dir).contains("detention"), "out of the playbook");
+    // A revision that corrects a wrong point keeps the wrong version too.
+    pb_edit(&c, json!([{"op": "revise", "id": floor, "text": "Floor is $2.60/mi loaded.",
+                       "wrong": {"why": "$2.40 didn't cover fuel in November", "evidence": ["the November settlement"]}}]), json!([]), "ai");
+    // The next plan sees both, with why.
+    let chain = c.handle(&json!({"op": "playbook", "category": "freight/negotiate"}))["chain"].clone();
+    assert_eq!(chain.as_array().unwrap().len(), 1, "freight has no playbook: {chain}");
+    let m = chain[0]["mistakes"].as_array().unwrap();
+    assert_eq!(m.len(), 2, "{chain}");
+    assert!(m.iter().any(|x| x["why"].as_str().unwrap().contains("Hollis refused")));
+    assert!(m.iter().any(|x| x["text"] == "Floor is $2.40/mi loaded."));
+    // Learning it again is refused, unless there's evidence the rebuttal didn't weigh.
+    let again = json!([{"op": "add", "section": "How I decide", "text": "Brokers always pay detention after 2 hours."}]);
+    let r = pb_edit(&c, again.clone(), json!([]), "ai");
+    assert!(r["errors"][0].as_str().unwrap().contains("found wrong before"), "{r}");
+    let mut same = again.clone();
+    same[0]["evidence"] = json!(["obj:case/memphis"]);
+    assert_eq!(pb_edit(&c, same, json!([]), "ai")["ok"], false, "the same evidence doesn't count");
+    let mut new = again.clone();
+    new[0]["evidence"] = json!(["obj:case/new-contract-with-detention-clause"]);
+    assert_eq!(pb_edit(&c, new, json!([]), "ai")["applied"], true);
+    // A plain retire (outdated, not wrong) is no rebuttal.
+    let entries = c.handle(&json!({"op": "playbook_entries", "category": "freight/negotiate"}))["entries"].clone();
+    let latest = entries.as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    pb_edit(&c, json!([{"op": "retire", "id": latest}]), json!([]), "ai");
+    assert_eq!(c.handle(&json!({"op": "playbook", "category": "freight/negotiate"}))["chain"][0]["mistakes"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_humans_edits_to_the_file_are_read_back_in() {
     let (c, _, dir) = core_with_playbooks();
     pb_edit(&c, json!([{"op": "add", "section": "How I decide", "text": "Floor is $2.40/mi."},

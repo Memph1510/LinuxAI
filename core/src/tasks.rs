@@ -370,7 +370,16 @@ impl Core {
         Value::Array((1..=segs.len()).filter_map(|n| {
             let cat = segs[..n].join("/");
             self.playbook_sync(&cat);
-            std::fs::read_to_string(self.playbook_path(&cat)).ok().map(|text| json!({"category": cat, "text": text}))
+            let mistakes: Vec<Value> = self.mistakes(&cat).into_iter().map(|m| json!({"text": m["text"], "why": m["why"]})).collect();
+            let text = std::fs::read_to_string(self.playbook_path(&cat)).ok();
+            if text.is_none() && mistakes.is_empty() {
+                return None;
+            }
+            let mut p = json!({"category": cat, "text": text.unwrap_or_default()});
+            if !mistakes.is_empty() {
+                p["mistakes"] = json!(mistakes);
+            }
+            Some(p)
         }).collect())
     }
 
