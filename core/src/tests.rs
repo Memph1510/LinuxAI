@@ -484,6 +484,47 @@ fn a_failure_stops_what_depends_on_it() {
 }
 
 #[test]
+fn a_model_that_does_clearly_better_is_suggested_and_only_the_humans_yes_switches() {
+    let turn = |c: &Arc<Core>, model: &str, ok: bool| c.handle(&json!({"op": "model_turn", "job": "reading_email", "model": model, "ok": ok, "tokens": 1000}));
+    let waiting_ask = |c: &Arc<Core>| c.handle(&json!({"op": "waiting"}))["plans"].as_array().unwrap().iter()
+        .find(|p| p["wait"]["question"].as_str().unwrap_or("").contains("Switch reading_email")).cloned();
+    for relayed in [true, false] {
+        let (c, _) = core();
+        assert_eq!(c.handle(&json!({"op": "models_set", "source": "human", "job": "reading_email", "uses": "model-a"}))["ok"], true);
+        assert_eq!(turn(&c, "model-b", true)["ok"], true);
+        assert_eq!(c.handle(&json!({"op": "model_turn", "job": "nonsense", "model": "x", "ok": true}))["ok"], false);
+        // model-a finishes 14 of 20 turns, model-b 20 of 20 (it was used before the human changed the table).
+        for i in 0..20 {
+            assert!(turn(&c, "model-a", i < 14)["suggested"].is_null(), "not before both have enough turns");
+        }
+        for _ in 0..18 {
+            assert!(turn(&c, "model-b", true)["suggested"].is_null());
+        }
+        let r = turn(&c, "model-b", true);
+        assert!(r["suggested"]["plan_id"].is_string(), "{r}");
+        let rec = c.handle(&json!({"op": "models"}))["record"]["reading_email"].clone();
+        assert!(rec.as_array().unwrap().iter().any(|m| m["model"] == "model-a" && m["reliability"] == 0.7), "{rec}");
+        let ask = waiting_ask(&c).expect("the human is asked");
+        assert!(ask["wait"]["question"].as_str().unwrap().contains("model-b has finished 100%"), "{ask}");
+        // At most once a month per job.
+        for _ in 0..5 {
+            assert!(turn(&c, "model-b", true)["suggested"].is_null());
+        }
+        if relayed {
+            // The AI passing on a yes doesn't change the table: it's the human's.
+            c.handle(&json!({"op": "answer", "source": "ai", "plan_id": ask["plan_id"], "text": "yes"}));
+            assert_eq!(c.handle(&json!({"op": "models"}))["jobs"].as_array().unwrap().iter()
+                .find(|j| j["job"] == "reading_email").unwrap()["uses"], "model-a");
+        } else {
+            c.handle(&json!({"op": "answer", "source": "human", "plan_id": ask["plan_id"], "text": "yes"}));
+            let job = c.handle(&json!({"op": "models"}))["jobs"].as_array().unwrap().iter()
+                .find(|j| j["job"] == "reading_email").cloned().unwrap();
+            assert_eq!((job["uses"].as_str(), job["from"].as_str()), (Some("model-b"), Some("your choice")));
+        }
+    }
+}
+
+#[test]
 fn playbooks_are_markdown_files_with_history() {
     let (c, _, dir) = core_with_playbooks();
     assert_eq!(c.handle(&json!({"op": "playbook_put", "category": "../etc/passwd", "text": "x", "reason": "r"}))["ok"], false);
@@ -818,6 +859,48 @@ fn changing_much_of_a_playbook_at_once_is_held() {
     let r = pb_edit(&c, json!(retire), json!([]), "ai");
     assert_eq!(r["applied"], false, "{r}");
     assert!(r["held"][0].as_str().unwrap().contains("3 of 6"));
+}
+
+#[test]
+fn a_lesson_found_wrong_is_kept_with_its_rebuttal_and_not_learned_again() {
+    let (c, _, dir) = core_with_playbooks();
+    pb_edit(&c, json!([{"op": "add", "section": "How I decide", "text": "Brokers always pay detention after two hours."},
+                      {"op": "add", "section": "How I decide", "text": "Floor is $2.40/mi loaded."}]), json!([]), "ai");
+    let entries = c.handle(&json!({"op": "playbook_entries", "category": "freight/negotiate"}))["entries"].clone();
+    let (detention, floor) = (entries[0]["id"].as_str().unwrap().to_string(), entries[1]["id"].as_str().unwrap().to_string());
+    // Saying it was wrong needs why and what showed it.
+    let r = pb_edit(&c, json!([{"op": "retire", "id": detention, "wrong": {"why": "Hollis didn't"}}]), json!([]), "ai");
+    assert!(r["errors"][0].as_str().unwrap().contains("evidence"), "{r}");
+    let r = pb_edit(&c, json!([{"op": "retire", "id": detention,
+                               "wrong": {"why": "Hollis refused detention on the Memphis load", "evidence": ["obj:case/memphis"]}}]), json!([]), "ai");
+    assert_eq!(r["applied"], true, "{r}");
+    assert!(!pb_file(&dir).contains("detention"), "out of the playbook");
+    // A revision that corrects a wrong point keeps the wrong version too.
+    pb_edit(&c, json!([{"op": "revise", "id": floor, "text": "Floor is $2.60/mi loaded.",
+                       "wrong": {"why": "$2.40 didn't cover fuel in November", "evidence": ["the November settlement"]}}]), json!([]), "ai");
+    // The next plan sees both, with why.
+    let chain = c.handle(&json!({"op": "playbook", "category": "freight/negotiate"}))["chain"].clone();
+    assert_eq!(chain.as_array().unwrap().len(), 1, "freight has no playbook: {chain}");
+    let m = chain[0]["mistakes"].as_array().unwrap();
+    assert_eq!(m.len(), 2, "{chain}");
+    assert!(m.iter().any(|x| x["why"].as_str().unwrap().contains("Hollis refused")));
+    assert!(m.iter().any(|x| x["text"] == "Floor is $2.40/mi loaded."));
+    // Learning it again is refused, unless there's evidence the rebuttal didn't weigh.
+    let again = json!([{"op": "add", "section": "How I decide", "text": "Brokers always pay detention after 2 hours."}]);
+    let r = pb_edit(&c, again.clone(), json!([]), "ai");
+    assert!(r["errors"][0].as_str().unwrap().contains("found wrong before"), "{r}");
+    let mut same = again.clone();
+    same[0]["evidence"] = json!(["obj:case/memphis"]);
+    assert_eq!(pb_edit(&c, same, json!([]), "ai")["ok"], false, "the same evidence doesn't count");
+    let mut new = again.clone();
+    new[0]["evidence"] = json!(["obj:case/new-contract-with-detention-clause"]);
+    assert_eq!(pb_edit(&c, new, json!([]), "ai")["applied"], true);
+    // A plain retire (outdated, not wrong) is no rebuttal.
+    let entries = c.handle(&json!({"op": "playbook_entries", "category": "freight/negotiate"}))["entries"].clone();
+    let latest = entries.as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    pb_edit(&c, json!([{"op": "retire", "id": latest}]), json!([]), "ai");
+    assert_eq!(c.handle(&json!({"op": "playbook", "category": "freight/negotiate"}))["chain"][0]["mistakes"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1876,4 +1959,46 @@ fn the_human_s_answers_are_on_record_and_the_training_data_is_theirs() {
     assert_eq!(data["answers"].as_array().map(Vec::len), Some(1), "{data}");
     let refused = c.handle(&json!({"op": "training_data", "_peer_ai": true}));
     assert_eq!(refused["ok"], false, "{refused}");
+}
+
+#[test]
+fn finished_work_leaves_a_note_the_next_plan_gets() {
+    let (c, _, _) = core_with_playbooks();
+    let r = c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Send the fuel report", "category": "office/reports"}}));
+    let id = r["task"].as_str().unwrap().to_string();
+    // The first plan doesn't check out; the second does.
+    c.handle(&json!({"op": "task_plan", "task": id, "plan": {"plan": "first try", "steps": [{"do": "haggle"}]}}));
+    let ok = c.handle(&json!({"op": "task_plan", "task": id, "plan": {"steps": [{"tell": "Report sent"}]}}));
+    assert_eq!(ok["tree"]["status"], "done", "{ok}");
+    let notes = c.handle(&json!({"op": "work_notes", "unreviewed": true}))["notes"].clone();
+    assert_eq!(notes.as_array().unwrap().len(), 1, "{notes}");
+    let note = &notes[0];
+    assert_eq!(note["outcome"], "done");
+    assert!(note["broke"][0].as_str().unwrap().contains("unknown verb"), "{note}");
+    assert!(note["fixed_by"][0].as_str().unwrap().contains("new plan"), "{note}");
+    assert!(note["not_checked"][0].as_str().unwrap().contains("no step of the plan checked it"), "{note}");
+    // The next piece of work in the same family gets the note with its brief.
+    c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Send the mileage report", "category": "office"}}));
+    let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
+    let needs = evs.iter().rev().find(|e| e["kind"] == "task.needs_plan").unwrap();
+    assert_eq!(needs["data"]["notes"][0]["title"], "Send the fuel report", "{needs}");
+    // An unrelated category doesn't.
+    c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Find a load", "category": "freight"}}));
+    let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
+    let needs = evs.iter().rev().find(|e| e["kind"] == "task.needs_plan").unwrap();
+    assert!(needs["data"]["notes"].as_array().unwrap().is_empty(), "{needs}");
+    // Once looked back over, a note isn't offered for review again; only work notes can be marked.
+    let nid = note["id"].as_str().unwrap();
+    assert_eq!(c.handle(&json!({"op": "work_notes_reviewed", "ids": [nid, id]}))["marked"], 1);
+    assert!(c.handle(&json!({"op": "work_notes", "unreviewed": true}))["notes"].as_array().unwrap().is_empty());
+    // Subtasks don't each write one: only the whole piece of work does, with the human's answers in it.
+    let r = c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Pick a lane", "category": "freight", "subtasks": [
+        {"key": "pick", "title": "Which lane?", "kind": "decision", "ask": {"opts": ["Dallas", "Atlanta"]}}]}}));
+    let pick = waiting_task(&c, "Which lane?");
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": pick["plan_id"], "text": "Atlanta"}));
+    let tree = c.handle(&json!({"op": "task", "task": r["task"]}))["tree"].clone();
+    assert_eq!(tree["status"], "done", "{tree:#}");
+    let all = c.handle(&json!({"op": "work_notes"}))["notes"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1]["human_answers"][0]["answer"], "Atlanta", "{:?}", all[1]);
 }

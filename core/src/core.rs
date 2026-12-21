@@ -523,6 +523,7 @@ impl Core {
                 self.sense(true);
                 json!({"ok": true, "state": *self.state.lk()})
             }
+            "work_notes" | "work_notes_reviewed" => self.work_note_op(op, req),
             op if op.starts_with("task") => self.task_op(op, req),
             op if op.starts_with("playbook") => self.playbook_op(op, req),
             op if op.starts_with("prompt") => self.prompt_op(op, req),
@@ -559,6 +560,18 @@ impl Core {
                     }).collect();
                 json!({"ok": true, "threads": list})
             }
+            // How each model did at its job (ACC: picking models by track record). Recorded by the AI's own
+            // sessions after every turn; when another model has clearly done better, the human is asked. Only their
+            // own yes changes the table.
+            "model_turn" => match crate::models::record_turn(&self.mem, req["job"].as_str().unwrap_or(""), req["model"].as_str().unwrap_or(""),
+                                                             req["ok"].as_bool().unwrap_or(false), req["tokens"].as_u64().unwrap_or(0), crate::memory::now()) {
+                Err(e) => json!({"ok": false, "error": e}),
+                Ok(None) => json!({"ok": true}),
+                Ok(Some((better, rate, cur))) => {
+                    let job = req["job"].as_str().unwrap_or("").to_string();
+                    json!({"ok": true, "suggested": self.suggest_model(&job, &better, rate, cur)})
+                }
+            },
             // Which model does which job is the human's choice; the AI reads the table and can suggest.
             "models_set" => {
                 if req["source"] != "human" {
