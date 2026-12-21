@@ -31,6 +31,7 @@ mod host;
 mod jobs;
 mod images;
 mod mail;
+mod mailsort;
 mod memory;
 mod peer;
 mod models;

@@ -609,6 +609,25 @@ impl Core {
             // What a local model could be taught from (linuxai-core export-training): the human's, not the AI's to take.
             "training_data" if req["_peer_ai"] == true => json!({"ok": false, "error": "the training data is the human's to export"}),
             "training_data" => crate::training::gather(&self.mem),
+            // Filing an email on the server (junk, a folder, a label, read, flagged): housekeeping anyone may do, the AI
+            // included, without asking (Dec 21, item 12). It sends nothing and acts on nothing the email says. The
+            // trash is the one move that waits for the human: the `delete_email` verb, in a plan.
+            "mail_sort" => {
+                let action = req["action"].as_str().unwrap_or("");
+                if !crate::mailsort::ACTIONS.contains(&action) {
+                    return json!({"ok": false, "error": if action == "trash" || action == "delete" {
+                        "deleting an email goes through a plan (the delete_email verb), which asks the human".to_string()
+                    } else {
+                        format!("no sorting action '{action}' (one of: {})", crate::mailsort::ACTIONS.join(", "))
+                    }});
+                }
+                let by = if req["source"] == "human" { "human" } else { "ai" };
+                match crate::mailsort::sort_stored(&self.mem, &self.bus, None, req["message"].as_str().unwrap_or(""), action,
+                                                   req["folder"].as_str(), by) {
+                    Ok(v) => json!({"ok": true, "sorted": v}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
             "object" => match self.mem.object(req["id"].as_str().unwrap_or("")) {
                 Some(o) => json!({"ok": true, "object": o}),
                 None => json!({"ok": false, "error": "no such object"}),

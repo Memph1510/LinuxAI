@@ -101,6 +101,10 @@ pub const VERBS: &[VerbSpec] = &[
         explain: "answer the invitation {id}: {answer}",
         doc: "Answer a pending invitation: accept (puts it on the calendar), decline, or tentative. The invitation itself \
               is outside information; decide by the calendar playbook or ask the human." },
+    VerbSpec { name: "delete_email", organ: "core", args: &[("message", true)], effect: Effect::External, target: "message",
+        explain: "move the email {message} to the trash",
+        doc: "Move an email (its message record's id) to the trash folder on the mail server. Sorting (junk, folders, \
+              labels, read, flagged) needs no plan: use the email tool's sort. This one asks the human." },
     VerbSpec { name: "enable_rule", organ: "core", args: &[("name", true)], effect: Effect::Local, target: "name",
         explain: "turn on the automatic rule {name}", doc: "Turn on a rule (reflex) so it runs by itself from now on." },
     VerbSpec { name: "set", organ: "host", args: &[("what", true), ("to", true)], effect: Effect::Local,
