@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use crate::crash::Locked;
 
 /// What the Workspace page may ask the core: reading what to show, and answering as the human.
-const CORE_OPS: [&str; 8] = ["tasks", "task", "waiting", "answer", "events", "state", "models", "models_set"];
+const CORE_OPS: [&str; 9] = ["tasks", "task", "waiting", "answer", "events", "state", "models", "models_set", "safety_notes"];
 
 /// What the Workspace page may ask the conversation service (`cortex converse`, running as the human): the
 /// conversation itself, the human's decisions in it, and the human's files as data.

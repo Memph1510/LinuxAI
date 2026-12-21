@@ -547,6 +547,11 @@ pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, nove
     r
 }
 
+/// Does this plan rest on outside information: labeled so by the harness, or waiting for what someone else sends?
+pub fn rests_on_outside(plan: &Value) -> bool {
+    plan["taint"] == "outside" || plan["steps"].as_array().map(|s| waits_on_outside(s)).unwrap_or(false)
+}
+
 /// Event kinds that carry what other people wrote.
 fn outside_event(kind: &str) -> bool {
     kind == "*" || kind.starts_with("message.") || kind.starts_with("invite.") || kind.starts_with("web.")
@@ -1413,6 +1418,9 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
         }
     }
     let text = verbs::explain(spec, &args);
+    // The safety monitor notes a command that reaches the network or key files in a plan resting on outside
+    // information. It only records; the step runs as decided.
+    crate::safety::watch_step(ctx.mem, ctx.bus, &exec.plan, &exec.name, verb, &args);
     // No action without its durable start record: otherwise a failure here and a retry could do the work twice.
     let jid = ctx.mem.journal_begin(&exec.id, &key, verb, &args, &text)
         .map_err(|e| format!("couldn't record '{text}' before doing it ({e}), so it wasn't done"))?;

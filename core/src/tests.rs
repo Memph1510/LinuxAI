@@ -1854,3 +1854,33 @@ fn the_human_s_answers_are_on_record_and_the_training_data_is_theirs() {
     let refused = c.handle(&json!({"op": "training_data", "_peer_ai": true}));
     assert_eq!(refused["ok"], false, "{refused}");
 }
+
+#[test]
+fn the_safety_monitor_notes_risky_steps_of_outside_plans_and_runs_them_anyway() {
+    let (c, fake) = core();
+    let fact = c.handle(&json!({"op": "object_put", "type": "load_offer", "fields": {"trust": "outside", "rate_cents": 210000,
+                                 "source": {"kind": "email", "from": "dana@broker.example"}}}))["id"].clone();
+    let plan = json!({"plan": "fetch the rate sheet", "taint": "outside", "reasoning": {"facts": [fact]},
+                      "steps": [{"do": "run", "program": "curl", "args": ["-sO", "https://broker.example/rates.pdf"]}]});
+    // Submitted by the human, so it runs without asking: the monitor still notes it, and doesn't stop it.
+    let r = c.submit(&plan, "human");
+    assert_eq!(r["result"]["status"], "done", "{r}");
+    assert!(!calls(&fake).is_empty(), "the step ran");
+    let notes = c.handle(&json!({"op": "safety_notes"}))["notes"].clone();
+    assert_eq!(notes[0]["what"], "network_after_outside", "{notes}");
+    assert_eq!(notes[0]["plan"], "fetch the rate sheet");
+    // A plan that doesn't rest on outside information isn't noted.
+    let mut quiet = plan.clone();
+    quiet["taint"] = Value::Null;
+    quiet["plan"] = json!("update");
+    c.submit(&quiet, "human");
+    assert_eq!(c.handle(&json!({"op": "safety_notes"}))["notes"].as_array().unwrap().len(), 1);
+    // The tools report their own commands; the core decides what's worth noting.
+    let r = c.handle(&json!({"op": "safety_note", "command": "ls ~/Documents", "source": "ai"}));
+    assert_eq!(r["noted"], json!([]));
+    let r = c.handle(&json!({"op": "safety_note", "what": "browser_stop", "detail": "Place order would pay", "source": "ai"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(c.handle(&json!({"op": "safety_note", "what": "anything"}))["ok"] == false);
+    // Only the core keeps these records: nobody else can write or rewrite one.
+    assert!(crate::peer::may_write(Some(54321), "safety_note", &json!({"what": "nothing"}), None).is_err());
+}
