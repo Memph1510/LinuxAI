@@ -793,6 +793,23 @@ def test_the_ai_reads_a_whole_email_as_information_and_sorts_it_but_trash_waits(
     assert err and "message record" in out
 
 
+def test_the_safety_monitor_records_and_never_blocks(env, live_core, tmp_path):
+    """Dec 21: after outside information, a command that reaches the internet or key files is noted for the human,
+    and still runs as it would have. Nothing is noted before any outside information."""
+    cfg, mem, tb, tmp = env
+    tb.core = live_core
+    tb.outside_seen = False
+    tb.t_run_command("cat ./.ssh/id_ed25519 || true", "x")
+    assert live_core.request("safety_notes")["notes"] == []
+    tb.outside_seen = True
+    out = tb.t_run_command("cat ./.ssh/id_ed25519 || echo ran-anyway", "x")
+    assert "ran-anyway" in out, out
+    notes = live_core.request("safety_notes")["notes"]
+    assert [n["what"] for n in notes] == ["key_files_after_outside"] and ".ssh/id_ed25519" in notes[0]["detail"]
+    ev = live_core.request("events", since=0)["events"]
+    assert any(e["kind"] == "safety.noted" for e in ev)
+
+
 def test_the_extractor_form_fits_the_apis_schema_limits():
     """The live API refused the first form (25 optional fields: "Schema is too complex"). Every form sent must fit."""
     optional, unions = M.schema_complexity(M.MAIL_SCHEMA)

@@ -128,6 +128,8 @@ button { cursor: pointer; }
 .ev { font-size: 12.5px; color: var(--fg-dim); display: grid; grid-template-columns: 54px minmax(0, 1fr); gap: 6px; }
 .ev time { font: 11px var(--mono); color: var(--fg-faint); padding-top: 2px; }
 .ev.you { color: var(--you); }
+.ev.watch span { color: var(--fg); border-left: 2px solid var(--you); padding-left: 6px; }
+.ev.watch span b { color: var(--you); font-weight: 600; }
 .demo { font: 11px var(--mono); color: var(--fg-faint); }
 .mrow { display: grid; gap: 3px; padding: 6px; border-radius: 7px; background: var(--panel-2); }
 .mrow b { font: 600 11px var(--mono); letter-spacing: .04em; color: var(--fg-dim); }
@@ -543,17 +545,30 @@ const words = {
   "browser.handoff": (d) => `Handed you a page: ${d.note || d.title || ""}`, "browser.showing": (d) => `Showing you: ${d.note || d.url || ""}`,
   "voice.heard": (d) => `You said: ${d.text || ""}`, "power.unplugged": () => "Unplugged: saving power", "power.plugged": () => "Plugged in",
   "service.failed": (d) => `A service failed: ${d.unit || ""}`, "mail.failed": (d) => `An email couldn't be read: ${d.error || ""}`, "you.answered": (d) => `You answered: ${d.text || ""}`, "models.changed": (d) => `Model for ${d.job}: ${d.now}`,
+  "safety.noted": (d) => `${watchWord[d.what] || d.what}: ${d.detail || ""}${d.plan ? ` (plan: ${d.plan})` : ""}`,
   "file.changed": (d) => `Changed: ${d.path || ""}`, "file.understood": (d) => `Looked at: ${d.path || ""}${d.about ? ` (${d.about})` : ""}`,
 };
-function addActivity(ev) {
+// The safety monitor: moments worth a second look, recorded, never blocked (Dec 21).
+const watchWord = { network_after_outside: "Watch: reached the internet after reading outside information",
+  key_files_after_outside: "Watch: touched key files after reading outside information", browser_stop: "Watch: stopped for your OK" };
+function drawActivity() {
+  $("activity").innerHTML = state.events.map((e) => `<div class="ev ${e.you ? "you" : ""} ${e.watch ? "watch" : ""}"><time>${hhmm(e.ts)}</time><span>${e.watch ? `<b>${esc(e.text.split(": ")[0])}:</b> ${esc(e.text.split(": ").slice(1).join(": "))}` : esc(e.text)}</span></div>`).join("");
+}
+async function loadSafety() {
+  const r = await core({ op: "safety_notes", limit: 20 });
+  for (const n of (r.notes || []).reverse()) addActivity({ kind: "safety.noted", id: n.id, ts: n.created, data: n }, false);
+  drawActivity();
+}
+function addActivity(ev, draw = true) {
   const f = words[ev.kind];
   if (!f) return;
   // A repeat folded into an earlier message replaces it (and moves it to the top) instead of adding another.
   const key = (ev.data && ev.data.folds) || ev.id;
   state.events = state.events.filter((e) => e.key === undefined || e.key !== key);
-  state.events.unshift({ key, ts: ev.ts, text: f(ev.data || {}), you: ev.kind.startsWith("you.") || ev.kind === "voice.heard" });
+  state.events.unshift({ key, ts: ev.ts, text: f(ev.data || {}), you: ev.kind.startsWith("you.") || ev.kind === "voice.heard",
+                         watch: ev.kind === "safety.noted" });
   state.events = state.events.slice(0, 60);
-  $("activity").innerHTML = state.events.map((e) => `<div class="ev ${e.you ? "you" : ""}"><time>${hhmm(e.ts)}</time><span>${esc(e.text)}</span></div>`).join("");
+  if (draw) drawActivity();
 }
 window.linuxaiEvent = (ev) => {
   addActivity(ev);
@@ -666,7 +681,7 @@ function demo(op, extra) {
 (async function start() {
   $("mode").textContent = live ? "" : "example data";
   followTalk();
-  await Promise.all([loadQuestions(), loadFiles(), loadTasks(), loadPages(), loadModels()]);
+  await Promise.all([loadQuestions(), loadFiles(), loadTasks(), loadPages(), loadModels(), loadSafety()]);
   if (!live) {
     openFile("/home/you/Documents/March expenses.docx");
     [["Looked at: IMG_2041.jpg (a red truck at a fuel island)", 1795060200], ["New work: Choosing a family SUV", 1795059000]]

@@ -39,6 +39,7 @@ mod models;
 mod playbooks;
 mod prompts;
 mod reach;
+mod safety;
 mod send;
 mod tasks;
 mod training;

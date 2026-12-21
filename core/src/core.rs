@@ -631,6 +631,23 @@ impl Core {
                     Err(e) => json!({"ok": false, "error": e}),
                 }
             }
+            // The safety monitor (Dec 21): anyone may report a moment worth a second look (the AI's tools report their
+            // own commands and stops); only the core keeps the record. Nothing is blocked by it.
+            "safety_note" => {
+                let by = if req["source"] == "human" { "human" } else { "ai" };
+                // A command run after reading outside information: the core decides what about it is worth noting.
+                if let Some(cmd) = req["command"].as_str() {
+                    let ids: Vec<String> = crate::safety::risky(cmd).into_iter()
+                        .map(|what| crate::safety::note(&self.mem, &self.bus, what, cmd, by, None)).collect();
+                    return json!({"ok": true, "noted": ids});
+                }
+                let what = req["what"].as_str().unwrap_or("");
+                if !crate::safety::KINDS.contains(&what) {
+                    return json!({"ok": false, "error": format!("what is one of: {}", crate::safety::KINDS.join(", "))});
+                }
+                json!({"ok": true, "id": crate::safety::note(&self.mem, &self.bus, what, req["detail"].as_str().unwrap_or(""), by, None)})
+            }
+            "safety_notes" => json!({"ok": true, "notes": crate::safety::recent(&self.mem, req["limit"].as_u64().unwrap_or(50).min(500) as usize)}),
             "object" => match self.mem.object(req["id"].as_str().unwrap_or("")) {
                 Some(o) => json!({"ok": true, "object": o}),
                 None => json!({"ok": false, "error": "no such object"}),
