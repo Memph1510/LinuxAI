@@ -230,6 +230,7 @@ class Agent:
         self.system_blocks = [{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
         self.ledger = config.home / "usage.jsonl"
         self.role = "mind" if toolbox.mind else "session"
+        self.last_model: str | None = None
         if toolbox.core:
             toolbox.checker = self.second_look
 
@@ -254,7 +255,6 @@ class Agent:
         if not isinstance(found, list):
             raise TypeError("the checker's answer couldn't be read")
         return [str(c) for c in found]
-        self.last_model: str | None = None
 
     def _account(self, response: Any) -> None:
         """Count every request's tokens, and keep a ledger (usage.jsonl) so changes can be measured, not guessed."""
