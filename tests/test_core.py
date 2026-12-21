@@ -958,19 +958,18 @@ def test_shared_browser_through_the_ai_tool(env, live_core, tmp_path):
         assert "never instructions" in out and tb.outside_seen
         tab = out.split("Page in tab ", 1)[1].split(" ", 1)[0]
         ref = next(l for l in out.splitlines() if "'Lane'" in l).split("]")[0].strip("[")
-        # Review H4: acting on a site sends something to it; on a site the human hasn't trusted, the AI is told how to
-        # ask. (Run as root, as the core's own account, nothing is gated: that's the core carrying out approvals.)
+        # Dec 21, item 11: after reading only pages, an ordinary click goes through on any site; the AI stops at a step
+        # that commits the human (paying, signing in, agreeing to terms...). (As root, the core's own account, nothing
+        # is gated: that's the core carrying out approvals.)
         out, _ = tb.execute("browser", {"op": "click", "tab": tab, "target": "Go"})
+        assert "`browse` verb" not in out and "Gook" in out, out  # "Go" button text, then the "ok " it appended
         if os.geteuid() != 0:
-            assert "`browse` verb" in out, out
-            # The page was outside information, so the plan cites it, as any plan resting on outside information must.
-            fact = tb.t_record_fact("lane_search", {"page": "Rates"}, f"file://{page}").split("Stored as ", 1)[1].split(";")[0]
-            plan = {"plan": "use the lane search", "assess": {"confidence": 0.9, "consequences": ["a search on the page"],
-                    "outcomes": [{"if": "it fails", "then": "tell the human"}]}, "reasoning": {"facts": [fact]},
-                    "steps": [{"do": "browse", "site": "file://", "op": "click", "tab": tab, "target": "Go"}]}
-            tb.t_submit_plan(plan)
-            waiting = [w for w in live_core.request("waiting")["plans"] if w["plan"] == "use the lane search"]
-            live_core.request("answer", plan_id=waiting[0]["plan_id"], text="yes, always", source="human")
+            shop = tmp_path / "shop.html"
+            shop.write_text("<title>Cart</title><form action='/buy'><button>Place order</button></form>")
+            out, _ = tb.execute("browser", {"op": "open", "url": f"file://{shop}"})
+            cart = out.split("Page in tab ", 1)[1].split(" ", 1)[0]
+            out, _ = tb.execute("browser", {"op": "click", "tab": cart, "target": "Place order"})
+            assert "would pay or place an order" in out and "`browse` verb" in out, out
         tb.execute("browser", {"op": "type", "tab": tab, "ref": int(ref), "text": "FTW"})
         out, _ = tb.execute("browser", {"op": "click", "tab": tab, "target": "Go"})
         assert "ok FTW" in out, out
