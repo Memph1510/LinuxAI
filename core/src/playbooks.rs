@@ -349,6 +349,23 @@ impl Core {
         json!({"ok": true, "applied": true, "changes": changes})
     }
 
+    /// Ask the human whether a job should use a model that has done clearly better at it. A yes or no question,
+    /// at most once a month per job; nothing changes unless they say yes themselves.
+    pub fn suggest_model(self: &Arc<Self>, job: &str, model: &str, rate: f64, current_rate: f64) -> Value {
+        let current = crate::models::effective(&self.mem, job).map(|(v, _)| v).unwrap_or_default();
+        let what = crate::models::JOBS.iter().find(|j| j.0 == job).map(|j| j.1).unwrap_or(job);
+        let pid = new_id("pp");
+        let pct = |x: f64| (x * 100.0).round() as i64;
+        self.mem.pb_save_proposal(&json!({"id": pid, "kind": "model", "job": job, "model": model, "was": current, "status": "held",
+            "reason": format!("{model} finished {}% of its turns at this job, {current} {}%", pct(rate), pct(current_rate))}));
+        let plan = json!({"plan": format!("suggest a model for {job}"), "proposal": pid,
+            "steps": [{"ask": format!("For {what}, {model} has finished {}% of its turns and {current}, which it uses now, {}%. \
+                                      Switch {job} to {model}?", pct(rate), pct(current_rate)),
+                       "opts": ["yes", "no"], "why": "Only you change which model does which job.", "as": "answer"}]});
+        let r = self.submit(&plan, "ai");
+        json!({"proposal": pid, "plan_id": r["result"]["plan_id"]})
+    }
+
     /// After a task: which playbook points helped or hurt. Points that keep hurting get flagged.
     pub fn playbook_feedback(self: &Arc<Self>, id: &str, helped: bool) -> Value {
         let Some(mut e) = self.mem.pb_entry(id) else { return json!({"ok": false, "error": "no such entry"}) };
@@ -375,6 +392,19 @@ impl Core {
         let yes = kind == "plan.finished" && read_approval(answer.as_str().unwrap_or("")).is_some();
         p["status"] = json!(if yes { "applied" } else { "declined" });
         self.mem.pb_save_proposal(&p);
+        if p["kind"] == "model" {
+            // The table is the human's: only their own answer changes it, never one passed on by the AI.
+            let human = self.mem.load_plan(summary["plan_id"].as_str().unwrap_or("")).map(|x| x["human_answered"] == true).unwrap_or(false);
+            let job = p["job"].as_str().unwrap_or("").to_string();
+            if yes && human {
+                crate::models::set(&self.mem, &self.bus, &job, p["model"].as_str().unwrap_or(""));
+            } else {
+                p["status"] = json!("declined");
+                self.mem.pb_save_proposal(&p);
+                self.bus.emit(&self.mem, "models.suggestion_declined", json!({"job": job, "model": p["model"], "proposal": pid}));
+            }
+            return;
+        }
         if p["kind"] == "prompt" {
             let name = p["name"].as_str().unwrap_or("").to_string();
             if yes {

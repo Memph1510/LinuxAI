@@ -215,10 +215,12 @@ class Agent:
         self.system_blocks = [{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
         self.ledger = config.home / "usage.jsonl"
         self.role = "mind" if toolbox.mind else "session"
+        self.last_model: str | None = None
 
     def _account(self, response: Any) -> None:
         """Count every request's tokens, and keep a ledger (usage.jsonl) so changes can be measured, not guessed."""
         u = response.usage
+        self.last_model = getattr(response, "model", None) or self.config.model
         read = getattr(u, "cache_read_input_tokens", 0) or 0
         write = getattr(u, "cache_creation_input_tokens", 0) or 0
         fresh = u.input_tokens or 0
@@ -383,6 +385,7 @@ class Agent:
         """One turn. False if it didn't complete: why is in `last_error`, and `last_error_transient` says whether
         trying again later may work (review 2026-11-30 #7: background callers couldn't tell)."""
         self.last_error, self.last_error_transient = None, False
+        self.last_model, tokens_before = None, self.usage["input"] + self.usage["output"]
         blocks = [{"type": "text", "text": self._context(intent)}, {"type": "text", "text": intent}]
         if spoken:
             blocks.append({"type": "text", "text": SPOKEN_NOTE})
@@ -410,7 +413,25 @@ class Agent:
             ui.out(ui.red(f"  {e}"))
         ui.out(ui.dim(f"  [tokens in {self.usage['input']:,} (from cache {self.usage['cache_read']:,}, "
                       f"written to cache {self.usage['cache_write']:,}) · out {self.usage['output']:,}]"))
+        self._report_turn(self.usage["input"] + self.usage["output"] - tokens_before)
         return self.last_error is None
+
+    # Not the model's doing: these don't count against it.
+    NOT_THE_MODEL = ("interrupted", "no valid Anthropic credentials", "couldn't reach the Anthropic API",
+                     "rate limited by the API")
+
+    def _report_turn(self, tokens: int) -> None:
+        """Tell the core how the model did (ACC: picking models by track record). The core keeps the record and may
+        ask the human about a change; it never changes the table itself. Bookkeeping only: never stops the AI."""
+        core = getattr(self.toolbox, "core", None)
+        if not core or self.last_error in self.NOT_THE_MODEL:
+            return
+        model = self.last_model or self.config.model
+        try:
+            core.request("model_turn", job="background" if self.role == "mind" else "thinking", model=model,
+                         ok=self.last_error is None, tokens=max(tokens, 0))
+        except Exception:  # noqa: BLE001, S110 - the record is for suggestions; never let it stop the AI
+            pass
 
     def _loop(self) -> None:
         while True:
