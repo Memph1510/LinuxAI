@@ -166,6 +166,25 @@ label through memory and files, mail isn't "verified" without our server's name,
 records and provenance, the core and mail never run as root (systemd does what needs root, for the core's account
 only), the journal never hands one step another's result, the AI's account emits no events, the human's agreements
 aren't overwritten, and a failed email is reported. Every review item is now fixed.
+**The AI's hands (draft, Dec 2026):** the screen organ can move, click, drag, scroll and type in any app through
+Wayland's virtual mouse and keyboard, gated per app like `browse` (`drive` verb); Esc twice stops it until the human
+presses Super+Esc; the human's own controls are never touched (docs/SCREEN.md, "The AI's hands"). Not yet run on a
+real screen.
+
+**Files as data (draft, Dec 2026):** `linuxai/files.py` and the `files` tool (docs/FILES.md). read_file reads Word,
+Excel, PowerPoint, OpenDocument and PDF files as text; files the AI writes carry labels on the file itself
+(`user.linuxai.*` extended attributes) and a `file.changed` event; `files` labels, finds, exports Markdown to Word
+and CSV to Excel, and lists recent changes across files, windows, pages and plans. Standard library only.
+
+**Photos, video and recordings as data (draft, Dec 2026):** each one is understood once when it's saved (a look by the `looking_at_files` model, a timed transcript made locally) and that's kept inside the file (the look only after the human turns it on with `LINUXAI_LOOK=on`; until then nothing is sent): labels, the photo's XMP description, a "LinuxAI transcript" subtitle track, or LRC lyrics. The `media` tool edits tracks directly with ffmpeg. See docs/MEDIA.md.
+
+**The AI's own workbench (draft, Dec 2026):** the `bench` tool gives the AI a private folder per job (`~/.local/share/linuxai/bench/<name>/`) where it writes, builds and tests without asking. Its commands run in the usual bubblewrap sandbox with only the bench writable (and HOME), no network unless the human opens that bench to it, and nothing leaves except through `deliver`, which the human approves like any write. Behind the scenes it can build but not deliver or go online. See docs/WORKBENCH.md.
+
+**Artifacts in the conversation (draft, Dec 2026):** the `artifact` tool makes a page, drawing or write-up that shows up in the conversation as a card and opens beside it (Made for you), kept with every version in `~/Artifacts/<name>/`. Pages run in a locked box: a sandboxed frame whose calls on the Workspace channel are dropped (only the page's own top-level script is honored), and a Workspace tab the browser organ keeps off the network entirely. See docs/ARTIFACTS.md.
+
+**The Workspace is chat-first (draft, Dec 2026):** the conversation runs as the human's user service `linuxai-conversation` (`cortex converse`), and the Workspace page shows it beside a files view and a document view. The agent's words, work and confirmations go to the page through `ui.set_backend`, so the terminal and the page share one code path. The browser organ's `talk` op forwards only six operations to the conversation's socket. See docs/VIEWS.md. Boot check: image/vmcheck/talk.py.
+
+**Eyes for outside apps (draft, Dec 2026):** the `screen` tool can `read` the words in any app's window on this machine (Tesseract, with screen boxes to point at or click), `look` at an area with the small `looking_at_screen` model and a question, or `shot` just an area at a smaller scale. No GPU, and nothing leaves the machine for `read`. See docs/SCREEN.md. Boot check: image/vmcheck/eyes.py.
 
 **A second independent review (2026-11-30, on Drive under `60_Review`)** found eleven more, mostly where one step
 succeeds and the next fails: partial rate confirmations filed as matches, the human's terms lost once a document

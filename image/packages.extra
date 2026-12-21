@@ -9,6 +9,8 @@ git
 poppler
 chromium
 imagemagick
+ffmpeg
+perl-image-exiftool
 whisper-cpp
 espeak-ng
 alsa-utils
@@ -17,6 +19,9 @@ quickshell
 foot
 ttf-dejavu
 grim
+# Reading the words in any app's window on this machine (the AI's screen read; no GPU, nothing sent).
+tesseract
+tesseract-data-eng
 blender
 bubblewrap
 gnupg

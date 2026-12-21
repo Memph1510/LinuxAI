@@ -5,7 +5,7 @@
 
 use crate::core::Core;
 use crate::engine;
-use crate::memory::new_id;
+use crate::memory::{new_id, now};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +13,8 @@ use crate::crash::Locked;
 
 pub const HUMAN_KINDS: &[&str] = &["action", "evaluation", "critique", "decision"];
 const FINISHED: &[&str] = &["done", "failed", "cancelled"];
+/// How many earlier work notes of a category come with a task that needs a plan.
+const NOTES_IN_BRIEF: usize = 3;
 
 /// What the human is asked for each kind of step, when the task doesn't say.
 fn default_ask(kind: &str, title: &str) -> (String, Value) {
@@ -186,7 +188,7 @@ impl Core {
             // The AI works out how to do it: it gets the task, its category's playbooks and similar cases.
             let cat = t["category"].as_str().unwrap_or("general").to_string();
             self.bus.emit(&self.mem, "task.needs_plan", json!({"task": id, "title": title, "category": cat,
-                "context": t["context"], "playbooks": self.playbook_chain(&cat)}));
+                "context": t["context"], "playbooks": self.playbook_chain(&cat), "notes": self.work_notes_for(&cat, NOTES_IN_BRIEF)}));
         }
     }
 
@@ -209,11 +211,16 @@ impl Core {
             }
         } else {
             let errs = r["report"]["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+            // What broke on the way is kept on the task, for its work note (what broke, then what fixed it).
+            let mut tries = self.mem.load_task(id).and_then(|t| t["tries"].as_array().cloned()).unwrap_or_default();
+            tries.push(json!({"at": now(), "problem": errs, "plan": plan["plan"]}));
             // Back to the AI to plan again.
-            if self.mem.transition_task(id, &["running", "waiting"], "needs_plan", &json!({"error": errs})).is_some() {
+            if self.mem.transition_task(id, &["running", "waiting"], "needs_plan", &json!({"error": errs, "tries": tries})).is_some() {
                 let t = self.mem.load_task(id).unwrap_or(json!({}));
+                let cat = t["category"].as_str().unwrap_or("general").to_string();
                 self.bus.emit(&self.mem, "task.needs_plan", json!({"task": id, "title": t["title"], "category": t["category"],
-                    "context": t["context"], "problem": errs, "playbooks": self.playbook_chain(t["category"].as_str().unwrap_or("general"))}));
+                    "context": t["context"], "problem": errs, "playbooks": self.playbook_chain(&cat),
+                    "notes": self.work_notes_for(&cat, NOTES_IN_BRIEF)}));
             }
         }
     }
@@ -221,6 +228,9 @@ impl Core {
     fn task_finish(self: &Arc<Self>, id: &str, from: &[&str], to: &str, patch: Value) {
         let Some(t) = self.mem.transition_task(id, from, to, &patch) else { return };
         let kind = if to == "done" { "task.done" } else { "task.failed" };
+        if t["parent"].is_null() {
+            self.write_work_note(id);
+        }
         self.bus.emit(&self.mem, kind, json!({"task": id, "title": t["title"], "category": t["category"],
             "kind": t["kind"], "result": t["result"], "error": t["error"], "parent": t["parent"], "evidence": t["evidence"]}));
         if let Some(p) = t["parent"].as_str() {
@@ -284,6 +294,85 @@ impl Core {
     // -----------------------------------------------------------------------------------------
     // API
     // -----------------------------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------------------------
+    // Work notes: what happened on a piece of work, written by the core when it ends
+    // -----------------------------------------------------------------------------------------
+
+    /// When a piece of work ends, the core writes down what happened on the way, from what it saw (no model): what
+    /// broke and what fixed it, what the human answered, what wasn't checked. The next plan in the same category gets
+    /// the most recent notes, and the mind looks back over them at quiet times for lessons the cases missed.
+    fn write_work_note(&self, id: &str) {
+        let tree = self.task_tree(id);
+        if tree.is_null() {
+            return;
+        }
+        let (mut broke, mut answers, mut fixed_by, mut outside) = (vec![], vec![], vec![], false);
+        fn walk(t: &Value, broke: &mut Vec<Value>, answers: &mut Vec<Value>, fixed_by: &mut Vec<Value>, outside: &mut bool) {
+            *outside |= t["trust"] == "outside";
+            let title = t["title"].as_str().unwrap_or("");
+            let tries = t["tries"].as_array().cloned().unwrap_or_default();
+            for x in &tries {
+                broke.push(json!(format!("{title}: {}", x["problem"].as_str().unwrap_or(""))));
+            }
+            if !tries.is_empty() && t["status"] == "done" {
+                fixed_by.push(json!(format!("{title}: a new plan after {} that didn't check out", tries.len())));
+            }
+            if t["status"] == "failed" {
+                if let Some(e) = t["error"].as_str().filter(|e| !e.is_empty()) {
+                    broke.push(json!(format!("{title}: {e}")));
+                }
+            }
+            if HUMAN_KINDS.contains(&t["kind"].as_str().unwrap_or("")) && t["status"] == "done" {
+                let a = &t["result"]["answer"];
+                let a = if a.is_null() { t["result"].clone() } else { a.clone() };
+                answers.push(json!({"step": title, "answer": a}));
+            }
+            for c in t["children"].as_array().into_iter().flatten() {
+                walk(c, broke, answers, fixed_by, outside);
+            }
+        }
+        walk(&tree, &mut broke, &mut answers, &mut fixed_by, &mut outside);
+        let mut fields = json!({"task": id, "title": tree["title"], "category": tree["category"].as_str().unwrap_or("general"),
+            "outcome": tree["status"], "broke": broke, "fixed_by": fixed_by, "human_answers": answers,
+            "not_checked": tree["evidence"]["not_checked"], "reviewed": false, "source": "core"});
+        if outside {
+            fields["trust"] = json!("outside");
+        }
+        self.mem.put_object("work_note", None, &fields);
+    }
+
+    /// The most recent work notes for a category and the categories around it (freight, freight/negotiate, ...).
+    pub fn work_notes_for(&self, cat: &str, n: usize) -> Value {
+        let related = |c: &str| c == cat || cat.starts_with(&format!("{c}/")) || c.starts_with(&format!("{cat}/"));
+        json!(self.mem.objects_query("work_note", "", vec![], true, Some(n),
+                                     |o| o["category"].as_str().map(related).unwrap_or(false))
+            .into_iter().map(slim_note).collect::<Vec<_>>())
+    }
+
+    pub fn work_note_op(&self, op: &str, req: &Value) -> Value {
+        match op {
+            // Notes the mind hasn't looked back over yet, oldest first.
+            "work_notes" => {
+                let limit = req["limit"].as_u64().unwrap_or(20).min(50) as usize;
+                let unreviewed = req["unreviewed"].as_bool().unwrap_or(false);
+                let notes = self.mem.objects_query("work_note", "", vec![], false, Some(limit),
+                                                   |o| !unreviewed || o["reviewed"] != true);
+                json!({"ok": true, "notes": notes.into_iter().map(slim_note).collect::<Vec<_>>()})
+            }
+            "work_notes_reviewed" => {
+                let mut n = 0;
+                for id in req["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if self.mem.object(id).map(|o| o["type"] == "work_note").unwrap_or(false)
+                        && self.mem.patch_object(id, &json!({"reviewed": true, "reviewed_at": now()})) {
+                        n += 1;
+                    }
+                }
+                json!({"ok": true, "marked": n})
+            }
+            _ => json!({"ok": false, "error": "unknown work note op"}),
+        }
+    }
 
     pub fn task_op(self: &Arc<Self>, op: &str, req: &Value) -> Value {
         let id = req["task"].as_str().unwrap_or("");
@@ -518,4 +607,15 @@ fn collect_playbooks(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>)
             out.push(format!("{prefix}{stem}"));
         }
     }
+}
+
+/// A work note as the AI reads it: what happened, without the bookkeeping.
+fn slim_note(mut o: Value) -> Value {
+    if let Value::Object(m) = &mut o {
+        for k in ["type", "handle", "source"] {
+            m.remove(k);
+        }
+        m.retain(|_, v| !(v.is_null() || v.as_array().map(Vec::is_empty).unwrap_or(false)));
+    }
+    o
 }

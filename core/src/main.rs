@@ -25,6 +25,7 @@ mod curation;
 mod core;
 mod crash;
 mod engine;
+mod hands;
 mod host;
 mod jobs;
 mod images;
