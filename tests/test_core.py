@@ -1288,6 +1288,17 @@ def test_the_mind_spends_thinking_by_level(env):
     assert len(turns) == 1 and "read_facts" in turns[0][2]
 
 
+def test_lessons_found_wrong_are_shown_with_the_playbooks():
+    """ACC: a mistake is kept with its rebuttal, so the AI sees what was already found wrong and doesn't relearn it."""
+    from linuxai.mind import render_playbooks
+    text = render_playbooks([{"category": "freight", "text": "# Freight\n- Floor $2.60"},
+                             {"category": "freight/negotiate", "text": "",
+                              "mistakes": [{"text": "Brokers always pay detention", "why": "Hollis refused it in Memphis"}]}])
+    assert "=== freight ===\n# Freight" in text
+    assert "Found wrong before" in text and "Brokers always pay detention (why: Hollis refused it in Memphis)" in text
+    assert render_playbooks([]) == ""
+
+
 def test_open_exchanges_are_in_the_ais_context(env, live_core):
     """A negotiation's state is kept in one place and shown to the AI, so a reply is understood without rereading."""
     from linuxai.agent import Agent
