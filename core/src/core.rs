@@ -493,6 +493,10 @@ impl Core {
                     // Acknowledged only once it's on record: an organ (mail) keeps its work until then.
                     let before = self.mem.write_failures().0;
                     self.emit(kind, req.get("data").cloned().unwrap_or(json!({})));
+                    if kind == "screen.input.stopped" {
+                        // The human stopped the AI's hands: write down what was in flight, for "carry on" later.
+                        self.note_stop(req["data"]["why"].as_str().unwrap_or("you stopped the AI's hands"), None);
+                    }
                     if self.mem.write_failures().0 > before {
                         json!({"ok": false, "error": format!("not recorded: {}", self.mem.write_failures().1)})
                     } else {
@@ -523,6 +527,8 @@ impl Core {
                 self.sense(true);
                 json!({"ok": true, "state": *self.state.lk()})
             }
+            "work_notes" | "work_notes_reviewed" => self.work_note_op(op, req),
+            "handoff" | "handoff_take" => self.handoff_op(op, req),
             op if op.starts_with("task") => self.task_op(op, req),
             op if op.starts_with("playbook") => self.playbook_op(op, req),
             op if op.starts_with("prompt") => self.prompt_op(op, req),
@@ -559,6 +565,18 @@ impl Core {
                     }).collect();
                 json!({"ok": true, "threads": list})
             }
+            // How each model did at its job (ACC: picking models by track record). Recorded by the AI's own
+            // sessions after every turn; when another model has clearly done better, the human is asked. Only their
+            // own yes changes the table.
+            "model_turn" => match crate::models::record_turn(&self.mem, req["job"].as_str().unwrap_or(""), req["model"].as_str().unwrap_or(""),
+                                                             req["ok"].as_bool().unwrap_or(false), req["tokens"].as_u64().unwrap_or(0), crate::memory::now()) {
+                Err(e) => json!({"ok": false, "error": e}),
+                Ok(None) => json!({"ok": true}),
+                Ok(Some((better, rate, cur))) => {
+                    let job = req["job"].as_str().unwrap_or("").to_string();
+                    json!({"ok": true, "suggested": self.suggest_model(&job, &better, rate, cur)})
+                }
+            },
             // Which model does which job is the human's choice; the AI reads the table and can suggest.
             "models_set" => {
                 if req["source"] != "human" {
@@ -591,6 +609,25 @@ impl Core {
             // What a local model could be taught from (linuxai-core export-training): the human's, not the AI's to take.
             "training_data" if req["_peer_ai"] == true => json!({"ok": false, "error": "the training data is the human's to export"}),
             "training_data" => crate::training::gather(&self.mem),
+            // Filing an email on the server (junk, a folder, a label, read, flagged): housekeeping anyone may do, the AI
+            // included, without asking (Dec 21, item 12). It sends nothing and acts on nothing the email says. The
+            // trash is the one move that waits for the human: the `delete_email` verb, in a plan.
+            "mail_sort" => {
+                let action = req["action"].as_str().unwrap_or("");
+                if !crate::mailsort::ACTIONS.contains(&action) {
+                    return json!({"ok": false, "error": if action == "trash" || action == "delete" {
+                        "deleting an email goes through a plan (the delete_email verb), which asks the human".to_string()
+                    } else {
+                        format!("no sorting action '{action}' (one of: {})", crate::mailsort::ACTIONS.join(", "))
+                    }});
+                }
+                let by = if req["source"] == "human" { "human" } else { "ai" };
+                match crate::mailsort::sort_stored(&self.mem, &self.bus, None, req["message"].as_str().unwrap_or(""), action,
+                                                   req["folder"].as_str(), by) {
+                    Ok(v) => json!({"ok": true, "sorted": v}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
             // The safety monitor (Dec 21): anyone may report a moment worth a second look (the AI's tools report their
             // own commands and stops); only the core keeps the record. Nothing is blocked by it.
             "safety_note" => {

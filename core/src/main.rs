@@ -15,6 +15,7 @@
 //!   linuxai-core calendar import FILE.ics | calendar watch           subscribed calendars and invitations in
 
 mod browser;
+mod commit;
 mod agreements;
 mod blender;
 mod calendar;
@@ -24,11 +25,13 @@ mod craft;
 mod core;
 mod crash;
 mod engine;
+mod handoff;
 mod hands;
 mod host;
 mod jobs;
 mod images;
 mod mail;
+mod mailsort;
 mod memory;
 mod peer;
 mod models;

@@ -35,9 +35,10 @@ if mode == "account":
           f"not the human's {'linuxai' not in groups and 'wheel' not in groups}; no sudo {'not allowed' in sudo}")
 
 elif mode == "socket":
-    assess = {"confidence": 0.95, "consequences": ["changes a machine setting"],
-              "outcomes": [{"if": "it misbehaves", "then": "set it back"}]}
-    plan = {"plan": "c1-check", "assess": assess, "steps": [{"do": "set", "what": "power.profile", "to": "power-saver"}]}
+    # Turning on a rule asks even on a dedicated machine (docs/DEDICATED.md), so the plan waits for the human here.
+    assess = {"confidence": 0.95, "consequences": ["turns on a rule"],
+              "outcomes": [{"if": "it misbehaves", "then": "turn it off"}]}
+    plan = {"plan": "c1-check", "assess": assess, "steps": [{"do": "enable_rule", "name": "vmcheck-power"}]}
     r = ctl({"op": "submit", "plan": plan, "source": "ai"}, AI)
     pid = (r.get("result") or {}).get("plan_id", "")
     a = ctl({"op": "answer", "plan_id": pid, "text": "yes, always", "source": "human"}, AI)
@@ -136,8 +137,8 @@ elif mode == "restart":
         time.sleep(2)
     mind_back = log().count("connected to the core") > before and sh(["systemctl", "is-active", "linuxai-mind"]) == "active"
     ctl({"op": "tell", "text": "vmcheck after the restart"})
-    assess = {"confidence": 0.95, "consequences": ["changes a machine setting"], "outcomes": [{"if": "it misbehaves", "then": "set it back"}]}
-    plan = {"plan": "restart-check", "assess": assess, "steps": [{"do": "set", "what": "power.profile", "to": "power-saver"}]}
+    assess = {"confidence": 0.95, "consequences": ["turns on a rule"], "outcomes": [{"if": "it misbehaves", "then": "turn it off"}]}
+    plan = {"plan": "restart-check", "assess": assess, "steps": [{"do": "enable_rule", "name": "vmcheck-power"}]}
     pid = ((ctl({"op": "submit", "plan": plan, "source": "ai"}, AI).get("result") or {}).get("plan_id", ""))
     text = ""
     for _ in range(30):

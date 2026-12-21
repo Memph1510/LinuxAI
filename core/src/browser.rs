@@ -538,6 +538,26 @@ impl Organ {
         covers(&r["mandates"], verb, site, outside)
     }
 
+    /// Would this click, typing or key commit the human (commit.rs)? None when it wouldn't, or nothing was found.
+    fn commit_of(&self, b: &Cdp, tab: &str, op: &str, req: &Value) -> Option<crate::commit::Commit> {
+        let (pick, enter, typing) = match op {
+            "click" => (find_js(req)?, false, false),
+            "type" => (find_js(req)?, req["enter"].as_bool().unwrap_or(false), true),
+            "key" => match req["key"].as_str().unwrap_or("Enter") {
+                "Enter" => ("document.activeElement".to_string(), true, false),
+                " " | "Space" => ("document.activeElement".to_string(), false, false),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let d = b.eval(tab, &format!("{}({pick}, {enter})", crate::commit::DESCRIBE_JS)).ok()?;
+        // Space on a focused button presses it; in a field it only types.
+        if op == "key" && !enter && !matches!(d["tag"].as_str(), Some("button")) {
+            return None;
+        }
+        crate::commit::classify(&d, typing)
+    }
+
     pub(crate) fn tell_core(&self, kind: &str, data: Value) {
         if let Some(c) = &self.core {
             let _ = c.request("event", json!({"kind": kind, "data": data}));
@@ -633,18 +653,39 @@ impl Organ {
         // OK (a plan with the `browse` verb); "always" lets the AI act there directly after.
         let page_site = |b: &Cdp| origin(&b.url_of(&tab).unwrap_or_default());
         let target_site = if matches!(op, "go" | "open") { origin(req["url"].as_str().unwrap_or("about:blank")) } else { page_site(&b) };
+        // Dec 21 (item 11 of the restriction sort): the AI browses, searches, fills in and clicks without asking, and
+        // stops where the human would be committed: paying, a card or password, signing in or up, accepting terms,
+        // sending or posting, booking or accepting, deleting, or a form it can't read (commit.rs). On outside
+        // information, acting on a site still goes through the human's trust per site, as before.
+        let sends = matches!(op, "click" | "type" | "key");
         if let Some(site) = req["approved_origin"].as_str() {
             if site != target_site {
                 return err(format!("approved for {site}, but this is {target_site}"));
             }
+            // The human approved this step on this site. A hard stop is carried out only when the plan named it, so they
+            // were asked about paying (say), not just about the site.
+            if let Some(c) = sends.then(|| self.commit_of(&b, &tab, op, req)).flatten() {
+                if c.hard() && req["commit"].as_str() != Some(c.name()) {
+                    return err(format!("that {} on {site}: submit the plan again with commit: \"{}\", so the human is asked about that", c.says(), c.name()));
+                }
+            }
         } else if req["_gate"] == true {
             let outside = req["taint"] == "outside";
-            let sends = matches!(op, "click" | "type" | "key");
             let leaks = matches!(op, "go" | "open") && outside && carries_data(req["url"].as_str().unwrap_or(""));
-            if (sends || leaks) && !self.trusted("browse", &target_site, outside) {
+            if ((sends && outside) || leaks) && !self.trusted("browse", &target_site, outside) {
                 let what = if sends { "acting on" } else { "opening that address on" };
-                return err(format!("{what} {target_site} sends something to that site: the first time it needs the human's OK. \
-                                    Submit a plan with the `browse` verb (site: \"{target_site}\"); if they say always, you can act there directly"));
+                return err(format!("{what} {target_site} sends something to that site, and you're working on outside information: \
+                                    the first time it needs the human's OK. Submit a plan with the `browse` verb (site: \"{target_site}\"); \
+                                    if they say always, you can act there directly"));
+            }
+            if sends {
+                if let Some(c) = self.commit_of(&b, &tab, op, req) {
+                    if c.hard() || !self.trusted("browse", &target_site, outside) {
+                        let tail = if c.hard() { ", every time" } else { "; if they say always, you can do that there directly" };
+                        return err(format!("that {} on {target_site}: it needs the human's OK{tail}. Submit a plan with the `browse` verb \
+                                            (site: \"{target_site}\", commit: \"{}\")", c.says(), c.name()));
+                    }
+                }
             }
         }
         let r: std::io::Result<Value> = (|| match op {
@@ -928,6 +969,7 @@ mod tests {
       <label for=q>Search lanes</label><input id=q name=q>
       <button onclick="document.getElementById('out').textContent = 'Results for ' + document.getElementById('q').value">Search</button>
       <form onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'Submitted ' + document.getElementById('q').value"></form>
+      <form onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'Ordered'"><button>Place order</button></form>
       <p id=out></p><a href="about:blank">Details</a>
       <input type=password name=pw value=secret>
     </body></html>"#;
@@ -994,12 +1036,26 @@ mod tests {
         let shot = organ.handle(&json!({"op": "shot", "tab": tab}));
         assert!(shot["data"].as_str().map(|d| d.len() > 1000).unwrap_or(false), "screenshot");
 
-        // Review H4: from anyone but the core, acting on a site the human hasn't trusted is refused, with the way
-        // forward; the core carries out an approved action, but only on the site it was approved for.
+        // Dec 21: the AI clicks and types without asking, and stops where the human would be committed (commit.rs).
         let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Search", "_gate": true}));
+        assert!(r["text"].as_str().unwrap_or("").contains("Results for"), "searching goes ahead: {r}");
+        assert_eq!(organ.handle(&json!({"op": "type", "tab": tab, "target": "search lanes", "text": "x", "_gate": true}))["ok"], true);
+        let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Place order", "_gate": true}));
+        assert_eq!(r["ok"], false, "{r}");
+        let e = r["error"].as_str().unwrap();
+        assert!(e.contains("would pay") && e.contains("every time") && e.contains("commit: \"pays\""), "{r}");
+        let r = organ.handle(&json!({"op": "type", "tab": tab, "selector": "input[name=pw]", "text": "x", "_gate": true}));
+        assert!(r["error"].as_str().unwrap_or("").contains("password"), "{r}");
+        // The core carries out an order only when the human was asked about the order, not just the site.
+        let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Place order", "approved_origin": "file://"}));
+        assert!(r["error"].as_str().unwrap_or("").contains("commit: \"pays\""), "{r}");
+        let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Place order", "approved_origin": "file://", "commit": "pays"}));
+        assert!(r["text"].as_str().unwrap_or("").contains("Ordered"), "{r}");
+        // Review H4, kept: on outside information, acting on a site the human hasn't trusted is refused, with the way
+        // forward; the core carries out an approved action, but only on the site it was approved for.
+        let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Search", "_gate": true, "taint": "outside"}));
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().unwrap().contains("`browse` verb (site: \"file://\")"), "{r}");
-        assert_eq!(organ.handle(&json!({"op": "type", "tab": tab, "target": "search lanes", "text": "x", "_gate": true}))["ok"], false);
         let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Search", "approved_origin": "file://"}));
         assert!(r["text"].as_str().unwrap_or("").contains("Results for"), "approved by the human: carried out: {r}");
         let r = organ.handle(&json!({"op": "click", "tab": tab, "target": "Search", "approved_origin": "https://dat.com"}));
