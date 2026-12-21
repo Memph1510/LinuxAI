@@ -263,6 +263,33 @@ fn a_long_action_does_not_freeze_the_core() {
 }
 
 #[test]
+fn stopping_the_ai_leaves_a_note_of_what_was_in_flight_shown_once_and_nothing_resumes() {
+    let (c, fake) = core();
+    let r = c.handle(&json!({"op": "task_create", "spec": {"title": "Sort the receipts"}}));
+    let task = r["task"].as_str().unwrap().to_string();
+    // Nothing stopped yet: nothing to show.
+    assert!(c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().is_empty());
+    // Esc twice on the screen: the hands organ tells the core, and the core writes down what was under way.
+    assert_eq!(c.handle(&json!({"op": "event", "kind": "screen.input.stopped", "data": {"why": "you pressed Esc twice"}}))["ok"], true);
+    // A conversation stopped with Ctrl-C says what its turn had done.
+    c.handle(&json!({"op": "handoff", "request": "file the receipts by month", "done": ["list_dir {\"path\": \"~/Receipts\"}"]}));
+    let notes = c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().clone();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes[0]["why"], "you pressed Esc twice");
+    assert!(notes[0]["tasks"].as_array().unwrap().iter().any(|t| t["task"] == json!(task)), "{notes:?}");
+    assert_eq!(notes[1]["session"]["request"], "file the receipts by month");
+    assert_eq!(notes[1]["session"]["done"].as_array().unwrap().len(), 1);
+    // Shown once; the task itself was left as it was, and nothing ran.
+    assert!(c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().is_empty());
+    assert_eq!(c.handle(&json!({"op": "task", "task": task}))["tree"]["status"], r["tree"]["status"]);
+    assert!(calls(&fake).is_empty());
+    // The AI's own account can't fake a stop.
+    let fake_stop = c.handle(&json!({"op": "event", "kind": "screen.input.stopped", "_peer_uid": 4242, "_peer_ai": true}));
+    assert_eq!(fake_stop["ok"], false);
+    assert!(c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn no_not_always_is_a_no() {
     for reply in ["no, not always", "not now", "never", "don't", "cancel that", "hmm, let me think"] {
         let (c, fake) = core();

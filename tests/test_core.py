@@ -602,6 +602,32 @@ class FakeExtractorClient:
         return NS(content=content, stop_reason=self.stop)
 
 
+def test_stopped_work_is_handed_to_the_next_conversation_once(env, live_core):
+    cfg, mem, tb, _ = env
+    tb.core = live_core
+
+    class StoppedAfterScript(FakeClient):
+        def _stream(self, **kw):
+            if not self.script:
+                raise KeyboardInterrupt  # the human pressed Ctrl-C (or the stop button) mid-turn
+            return super()._stream(**kw)
+
+    client = StoppedAfterScript([_msg([_tool("t1", "run_command", {"command": "echo sorted", "why": "x"})], "tool_use")])
+    agent = Agent(cfg, mem, tb, client=client)
+    assert not agent.turn("tidy my downloads") and agent.last_error == "interrupted"
+    # A later conversation sees where it stood, once, and is told not to resume on its own.
+    client = FakeClient([_msg([NS(type="text", text="It stood at the listing.")], "end_turn"),
+                         _msg([NS(type="text", text="ok")], "end_turn")])
+    later = Agent(cfg, mem, tb, client=client)
+    later.reset()
+    later.turn("where were we?")
+    ctx = client.requests[0]["messages"][0]["content"][0]["text"]
+    assert "<stopped_work>" in ctx and "Don't pick it up on your own" in ctx, ctx
+    assert "They had asked: tidy my downloads" in ctx and "run_command" in ctx and "echo sorted" in ctx
+    later.turn("thanks")
+    assert "<stopped_work>" not in client.requests[1]["messages"][-1]["content"][0]["text"]
+
+
 def test_the_extractor_has_no_tools_and_reports_failure():
     facts = M.MailFacts(category="load_offer", summary="x")
     client = FakeExtractorClient(facts)

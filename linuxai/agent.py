@@ -321,6 +321,9 @@ class Agent:
                 waiting = self.toolbox.core.request("waiting")["plans"]
             except Exception:  # noqa: BLE001
                 waiting = []
+            stopped = self._stopped_context()
+            if stopped:
+                parts.append(stopped)
             if waiting:
                 parts.append("<waiting_plans>\n" + "\n".join(
                     f"- {w['plan_id']} {w['plan']} [{w['status']}]: "
@@ -334,6 +337,54 @@ class Agent:
                 parts.append(cal)
         parts.append(f"<cwd>{self.toolbox.cwd}</cwd>")
         return "\n\n".join(parts)
+
+    def _hand_off(self, intent: str, start: int) -> None:
+        """The human stopped this turn: tell the core what it was doing, so "carry on" can pick it up later (ACC's
+        handoff on stop). Nothing resumes on its own."""
+        if not self.toolbox.core or self.role != "session":
+            return
+        done = []
+        for m in self.messages[start:]:
+            if m["role"] != "assistant":
+                continue
+            for b in m["content"]:
+                kind = b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+                if kind == "tool_use":
+                    name = b.get("name") if isinstance(b, dict) else b.name
+                    args = b.get("input") if isinstance(b, dict) else b.input
+                    done.append(f"{name} {json.dumps(args, default=str)[:200]}")
+        try:
+            self.toolbox.core.request("handoff", request=intent, done=done, outside=self.toolbox.outside_seen)
+        except Exception:  # noqa: BLE001, S110 - the note helps later; the stop itself has already happened
+            pass
+
+    def _stopped_context(self) -> str:
+        """Work the human stopped (Esc twice on the screen, or Ctrl-C here), shown once so "carry on" can pick it up."""
+        if not self.toolbox.core or self.role != "session":
+            return ""
+        try:
+            notes = self.toolbox.core.request("handoff_take")["stopped"]
+        except Exception:  # noqa: BLE001 - context, not essential
+            return ""
+        lines = []
+        for n in notes:
+            lines.append(f"Stopped {time_ago(n.get('at') or time.time())} ({n.get('why')}).")
+            sess = n.get("session") or {}
+            if sess.get("request"):
+                lines.append(f"- They had asked: {sess['request']}")
+            if sess.get("done"):
+                lines.append("- Done before the stop: " + "; ".join(sess["done"]))
+            if sess.get("outside"):
+                self.toolbox.outside_seen = True  # what it did had read outside information, and so does this
+                lines.append("- That work had read outside information.")
+            for t in n.get("tasks") or []:
+                lines.append(f"- Task under way: {t.get('task')} {t.get('title')} [{t.get('status')}]")
+            for p in n.get("plans") or []:
+                lines.append(f"- Plan: {p.get('plan_id')} {p.get('plan')} [{p.get('status')}]")
+        if not lines:
+            return ""
+        return ("<stopped_work>\nThe human stopped this work and nothing has resumed. Don't pick it up on your own: "
+                "if they ask you to carry on, this is where it stood.\n" + "\n".join(lines) + "\n</stopped_work>")
 
     def _threads_context(self) -> str:
         """Exchanges in progress (negotiations, back-and-forths): where each stands, so nothing is reread."""
@@ -425,6 +476,7 @@ class Agent:
         trying again later may work (review 2026-11-30 #7: background callers couldn't tell)."""
         self.last_error, self.last_error_transient = None, False
         self.last_model, tokens_before = None, self.usage["input"] + self.usage["output"]
+        start = len(self.messages)
         blocks = [{"type": "text", "text": self._context(intent)}, {"type": "text", "text": intent}]
         if spoken:
             blocks.append({"type": "text", "text": SPOKEN_NOTE})
@@ -434,6 +486,7 @@ class Agent:
         except KeyboardInterrupt:
             self.last_error = "interrupted"
             ui.out(ui.yellow("\n  ■ interrupted. Tell me what to do next."))
+            self._hand_off(intent, start)
         except anthropic.AuthenticationError:
             self.last_error = "no valid Anthropic credentials"
             ui.out(ui.red("  No valid Anthropic credentials. Set ANTHROPIC_API_KEY (or run `ant auth login`)."))
