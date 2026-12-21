@@ -491,8 +491,31 @@ pub fn check(plan: &Value, mem: &Memory, source: &str, threshold: f64) -> Report
 
 const ASSESS_HELP: &str = "before acting, assess it: add \"assess\": {\"confidence\": 0-1, \"consequences\": [what this will cause], \"outcomes\": [{\"if\": what might happen, \"then\": what you'd do}], \"unknowns\": [what you don't know yet], \"research\": what you looked into, \"verify\": [what the plan's own steps check about the result, if any]}";
 
+/// Whether this is a dedicated machine (docs/DEDICATED.md): one that holds nothing personal, where the human wants the
+/// AI to work the way the Claude app does. `LINUXAI_DEDICATED=1` or `0` decides; without it, the file
+/// /etc/linuxai/dedicated (shipped in the image, the human's to delete) turns it on.
+pub fn dedicated() -> bool {
+    match std::env::var("LINUXAI_DEDICATED") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true"),
+        Err(_) => std::path::Path::new("/etc/linuxai/dedicated").exists(),
+    }
+}
+
+/// Local verbs that still ask on a dedicated machine: answering an invite speaks for the human to someone else, and
+/// turning on a rule hands the AI a standing permission of its own making.
+const ASKS_ON_DEDICATED: &[&str] = &["answer_invite", "enable_rule"];
+
 /// `novelty` is Some(reason) when the plan is a first-time situation (decided by the core from playbooks and cases).
 pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, novelty: Option<&str>) -> Report {
+    check_on(plan, mem, source, threshold, novelty, dedicated())
+}
+
+/// `check_with` with the dedicated-machine setting given, not read (tests, and anywhere it's already known).
+/// On a dedicated machine, a plan that doesn't rest on outside information runs its Local effects (power, services,
+/// programs, the human's own calendar) on its own, and a second look (low confidence, unknowns, a first time) is
+/// shown with the plan but doesn't hold it. External and Money effects, answering invites, turning on rules, and
+/// anything resting on outside information still ask, as everywhere.
+pub fn check_on(plan: &Value, mem: &Memory, source: &str, threshold: f64, novelty: Option<&str>, dedicated: bool) -> Report {
     let mut r = Report::default();
     let steps = match plan.get("steps") {
         Some(Value::Array(s)) => s.clone(),
@@ -520,6 +543,15 @@ pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, nove
     }
     check_block(&steps, "steps", &mut defined, &mandates, &mut r, 0);
     let ai = source == "ai";
+    let local_only = dedicated && !outside;
+    if local_only {
+        for e in r.effects.iter_mut() {
+            let verb = e["verb"].as_str().unwrap_or("");
+            if e["effect"] == "local" && !ASKS_ON_DEDICATED.contains(&verb) {
+                e["covered"] = json!(true);
+            }
+        }
+    }
     let has_effects = r.effects.iter().any(|e| e["effect"] != "internal");
     let uncovered = r.effects.iter().any(|e| e["covered"] == false);
     if ai && has_effects {
@@ -542,9 +574,29 @@ pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, nove
             }
         }
     }
-    r.needs_approval = ai && (uncovered || !r.review.is_empty());
+    let mut checker_open = false;
+    if ai && has_effects {
+        // A separate checker looked at this plan (ACC: builder and reviewer) and something it raised is still open:
+        // the human sees it with the plan, even where they've said the AI may do this kind of thing on its own.
+        let open = second_look_concerns(plan);
+        if !open.is_empty() {
+            checker_open = true;
+            r.review.push(format!("a separate check of the plan raised: {}", open.join("; ")));
+        }
+    }
+    // A second look holds the plan for the human, except on a dedicated machine where everything it would do is
+    // already covered: there it's shown with the plan (and in the journal) and the plan goes ahead. What the separate
+    // checker raised always holds it.
+    let review_holds = !r.review.is_empty() && (!local_only || uncovered || checker_open);
+    r.needs_approval = ai && (uncovered || review_holds);
     r.ok = r.errors.is_empty();
     r
+}
+
+/// What a separate check of the plan raised and the author didn't settle (set by the harness, not the author).
+fn second_look_concerns(plan: &Value) -> Vec<String> {
+    plan["second_look"]["concerns"].as_array().into_iter().flatten()
+        .filter_map(|c| c.as_str().map(str::trim).filter(|c| !c.is_empty()).map(String::from)).take(5).collect()
 }
 
 /// Event kinds that carry what other people wrote.
@@ -871,6 +923,13 @@ fn request_approval(exec: &mut Exec, report: &Report, ctx: &Ctx) {
             q.push_str("\nBased on outside information:");
             for f in &report.outside_facts {
                 q.push_str(&format!("\n• {}", describe_fact(f)));
+            }
+        }
+        let raised = second_look_concerns(&exec.plan);
+        if !raised.is_empty() {
+            q.push_str("\nA separate check of this plan raised:");
+            for c in &raised {
+                q.push_str(&format!("\n• {c}"));
             }
         }
         q.push_str("\nOK?");

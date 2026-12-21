@@ -1,0 +1,6 @@
+# This machine is dedicated to LinuxAI: nothing personal on it, so the AI works the way the Claude app does.
+# Auto mode by default, benches online and able to read your files (keys and logins stay hidden), files
+# delivered and replaced without a question, looks on in conversation, and the same behind the scenes.
+# Sends, payments, invites, turning on rules and anything resting on email or the web still ask.
+# Delete this file (sudo rm /etc/linuxai/dedicated) and restart to go back to the stricter defaults.
+# See docs/DEDICATED.md.

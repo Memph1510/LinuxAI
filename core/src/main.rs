@@ -25,6 +25,7 @@ mod craft;
 mod core;
 mod crash;
 mod engine;
+mod handoff;
 mod hands;
 mod host;
 mod jobs;
