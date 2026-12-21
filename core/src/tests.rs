@@ -263,6 +263,33 @@ fn a_long_action_does_not_freeze_the_core() {
 }
 
 #[test]
+fn stopping_the_ai_leaves_a_note_of_what_was_in_flight_shown_once_and_nothing_resumes() {
+    let (c, fake) = core();
+    let r = c.handle(&json!({"op": "task_create", "spec": {"title": "Sort the receipts"}}));
+    let task = r["task"].as_str().unwrap().to_string();
+    // Nothing stopped yet: nothing to show.
+    assert!(c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().is_empty());
+    // Esc twice on the screen: the hands organ tells the core, and the core writes down what was under way.
+    assert_eq!(c.handle(&json!({"op": "event", "kind": "screen.input.stopped", "data": {"why": "you pressed Esc twice"}}))["ok"], true);
+    // A conversation stopped with Ctrl-C says what its turn had done.
+    c.handle(&json!({"op": "handoff", "request": "file the receipts by month", "done": ["list_dir {\"path\": \"~/Receipts\"}"]}));
+    let notes = c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().clone();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes[0]["why"], "you pressed Esc twice");
+    assert!(notes[0]["tasks"].as_array().unwrap().iter().any(|t| t["task"] == json!(task)), "{notes:?}");
+    assert_eq!(notes[1]["session"]["request"], "file the receipts by month");
+    assert_eq!(notes[1]["session"]["done"].as_array().unwrap().len(), 1);
+    // Shown once; the task itself was left as it was, and nothing ran.
+    assert!(c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().is_empty());
+    assert_eq!(c.handle(&json!({"op": "task", "task": task}))["tree"]["status"], r["tree"]["status"]);
+    assert!(calls(&fake).is_empty());
+    // The AI's own account can't fake a stop.
+    let fake_stop = c.handle(&json!({"op": "event", "kind": "screen.input.stopped", "_peer_uid": 4242, "_peer_ai": true}));
+    assert_eq!(fake_stop["ok"], false);
+    assert!(c.handle(&json!({"op": "handoff_take"}))["stopped"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn no_not_always_is_a_no() {
     for reply in ["no, not always", "not now", "never", "don't", "cancel that", "hmm, let me think"] {
         let (c, fake) = core();
@@ -481,6 +508,47 @@ fn a_failure_stops_what_depends_on_it() {
     assert_eq!(tree["status"], "failed");
     let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
     assert!(!evs.iter().any(|e| e["kind"] == "ai.tell" && e["data"]["text"] == "booked"));
+}
+
+#[test]
+fn a_model_that_does_clearly_better_is_suggested_and_only_the_humans_yes_switches() {
+    let turn = |c: &Arc<Core>, model: &str, ok: bool| c.handle(&json!({"op": "model_turn", "job": "reading_email", "model": model, "ok": ok, "tokens": 1000}));
+    let waiting_ask = |c: &Arc<Core>| c.handle(&json!({"op": "waiting"}))["plans"].as_array().unwrap().iter()
+        .find(|p| p["wait"]["question"].as_str().unwrap_or("").contains("Switch reading_email")).cloned();
+    for relayed in [true, false] {
+        let (c, _) = core();
+        assert_eq!(c.handle(&json!({"op": "models_set", "source": "human", "job": "reading_email", "uses": "model-a"}))["ok"], true);
+        assert_eq!(turn(&c, "model-b", true)["ok"], true);
+        assert_eq!(c.handle(&json!({"op": "model_turn", "job": "nonsense", "model": "x", "ok": true}))["ok"], false);
+        // model-a finishes 14 of 20 turns, model-b 20 of 20 (it was used before the human changed the table).
+        for i in 0..20 {
+            assert!(turn(&c, "model-a", i < 14)["suggested"].is_null(), "not before both have enough turns");
+        }
+        for _ in 0..18 {
+            assert!(turn(&c, "model-b", true)["suggested"].is_null());
+        }
+        let r = turn(&c, "model-b", true);
+        assert!(r["suggested"]["plan_id"].is_string(), "{r}");
+        let rec = c.handle(&json!({"op": "models"}))["record"]["reading_email"].clone();
+        assert!(rec.as_array().unwrap().iter().any(|m| m["model"] == "model-a" && m["reliability"] == 0.7), "{rec}");
+        let ask = waiting_ask(&c).expect("the human is asked");
+        assert!(ask["wait"]["question"].as_str().unwrap().contains("model-b has finished 100%"), "{ask}");
+        // At most once a month per job.
+        for _ in 0..5 {
+            assert!(turn(&c, "model-b", true)["suggested"].is_null());
+        }
+        if relayed {
+            // The AI passing on a yes doesn't change the table: it's the human's.
+            c.handle(&json!({"op": "answer", "source": "ai", "plan_id": ask["plan_id"], "text": "yes"}));
+            assert_eq!(c.handle(&json!({"op": "models"}))["jobs"].as_array().unwrap().iter()
+                .find(|j| j["job"] == "reading_email").unwrap()["uses"], "model-a");
+        } else {
+            c.handle(&json!({"op": "answer", "source": "human", "plan_id": ask["plan_id"], "text": "yes"}));
+            let job = c.handle(&json!({"op": "models"}))["jobs"].as_array().unwrap().iter()
+                .find(|j| j["job"] == "reading_email").cloned().unwrap();
+            assert_eq!((job["uses"].as_str(), job["from"].as_str()), (Some("model-b"), Some("your choice")));
+        }
+    }
 }
 
 #[test]
@@ -821,6 +889,48 @@ fn changing_much_of_a_playbook_at_once_is_held() {
 }
 
 #[test]
+fn a_lesson_found_wrong_is_kept_with_its_rebuttal_and_not_learned_again() {
+    let (c, _, dir) = core_with_playbooks();
+    pb_edit(&c, json!([{"op": "add", "section": "How I decide", "text": "Brokers always pay detention after two hours."},
+                      {"op": "add", "section": "How I decide", "text": "Floor is $2.40/mi loaded."}]), json!([]), "ai");
+    let entries = c.handle(&json!({"op": "playbook_entries", "category": "freight/negotiate"}))["entries"].clone();
+    let (detention, floor) = (entries[0]["id"].as_str().unwrap().to_string(), entries[1]["id"].as_str().unwrap().to_string());
+    // Saying it was wrong needs why and what showed it.
+    let r = pb_edit(&c, json!([{"op": "retire", "id": detention, "wrong": {"why": "Hollis didn't"}}]), json!([]), "ai");
+    assert!(r["errors"][0].as_str().unwrap().contains("evidence"), "{r}");
+    let r = pb_edit(&c, json!([{"op": "retire", "id": detention,
+                               "wrong": {"why": "Hollis refused detention on the Memphis load", "evidence": ["obj:case/memphis"]}}]), json!([]), "ai");
+    assert_eq!(r["applied"], true, "{r}");
+    assert!(!pb_file(&dir).contains("detention"), "out of the playbook");
+    // A revision that corrects a wrong point keeps the wrong version too.
+    pb_edit(&c, json!([{"op": "revise", "id": floor, "text": "Floor is $2.60/mi loaded.",
+                       "wrong": {"why": "$2.40 didn't cover fuel in November", "evidence": ["the November settlement"]}}]), json!([]), "ai");
+    // The next plan sees both, with why.
+    let chain = c.handle(&json!({"op": "playbook", "category": "freight/negotiate"}))["chain"].clone();
+    assert_eq!(chain.as_array().unwrap().len(), 1, "freight has no playbook: {chain}");
+    let m = chain[0]["mistakes"].as_array().unwrap();
+    assert_eq!(m.len(), 2, "{chain}");
+    assert!(m.iter().any(|x| x["why"].as_str().unwrap().contains("Hollis refused")));
+    assert!(m.iter().any(|x| x["text"] == "Floor is $2.40/mi loaded."));
+    // Learning it again is refused, unless there's evidence the rebuttal didn't weigh.
+    let again = json!([{"op": "add", "section": "How I decide", "text": "Brokers always pay detention after 2 hours."}]);
+    let r = pb_edit(&c, again.clone(), json!([]), "ai");
+    assert!(r["errors"][0].as_str().unwrap().contains("found wrong before"), "{r}");
+    let mut same = again.clone();
+    same[0]["evidence"] = json!(["obj:case/memphis"]);
+    assert_eq!(pb_edit(&c, same, json!([]), "ai")["ok"], false, "the same evidence doesn't count");
+    let mut new = again.clone();
+    new[0]["evidence"] = json!(["obj:case/new-contract-with-detention-clause"]);
+    assert_eq!(pb_edit(&c, new, json!([]), "ai")["applied"], true);
+    // A plain retire (outdated, not wrong) is no rebuttal.
+    let entries = c.handle(&json!({"op": "playbook_entries", "category": "freight/negotiate"}))["entries"].clone();
+    let latest = entries.as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    pb_edit(&c, json!([{"op": "retire", "id": latest}]), json!([]), "ai");
+    assert_eq!(c.handle(&json!({"op": "playbook", "category": "freight/negotiate"}))["chain"][0]["mistakes"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_humans_edits_to_the_file_are_read_back_in() {
     let (c, _, dir) = core_with_playbooks();
     pb_edit(&c, json!([{"op": "add", "section": "How I decide", "text": "Floor is $2.40/mi."},
@@ -901,6 +1011,29 @@ fn ordinary_trust_does_not_cover_acting_on_outside_information() {
     let mut other = outside_plan(json!([id2]));
     other["steps"] = json!([{"do": "restart", "unit": "x.service"}]);
     assert_eq!(c.submit(&other, "ai")["result"]["status"], "waiting:answer");
+}
+
+#[test]
+fn what_a_separate_check_of_the_plan_raised_goes_to_the_human_even_with_standing_permission() {
+    let (c, fake) = core();
+    trust_set(&c);
+    let first = c.submit(&outside_plan(json!([offer(&c, false)])), "ai");
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": first["result"]["plan_id"], "text": "always"}));
+    assert_eq!(calls(&fake).len(), 1);
+    // Standing permission covers this plan, but the separate checker raised something that wasn't settled.
+    let mut plan = outside_plan(json!([offer(&c, true)]));
+    plan["second_look"] = json!({"concerns": ["the rate in the plan doesn't match the email", "  "]});
+    let r = c.submit(&plan, "ai");
+    assert_eq!(r["result"]["status"], "waiting:answer", "{r}");
+    let q = r["result"]["wait"]["question"].as_str().unwrap();
+    assert!(q.contains("A separate check of this plan raised:\n• the rate in the plan doesn't match the email\nOK?"), "{q}");
+    assert!(r["result"]["wait"]["why"].as_str().unwrap().contains("a separate check of the plan raised"));
+    assert_eq!(calls(&fake).len(), 1, "nothing ran");
+    // With nothing raised it goes ahead as before; a plan that changes nothing never waits on a check.
+    plan["second_look"] = json!({"concerns": []});
+    assert_eq!(c.submit(&plan, "ai")["result"]["status"], "done");
+    let quiet = json!({"plan": "q", "second_look": {"concerns": ["x"]}, "steps": [{"do": "log", "text": "hi"}]});
+    assert!(!engine::check(&quiet, &c.mem, "ai", 0.8).needs_approval);
 }
 
 #[test]
@@ -1853,4 +1986,124 @@ fn the_human_s_answers_are_on_record_and_the_training_data_is_theirs() {
     assert_eq!(data["answers"].as_array().map(Vec::len), Some(1), "{data}");
     let refused = c.handle(&json!({"op": "training_data", "_peer_ai": true}));
     assert_eq!(refused["ok"], false, "{refused}");
+}
+
+#[test]
+fn finished_work_leaves_a_note_the_next_plan_gets() {
+    let (c, _, _) = core_with_playbooks();
+    let r = c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Send the fuel report", "category": "office/reports"}}));
+    let id = r["task"].as_str().unwrap().to_string();
+    // The first plan doesn't check out; the second does.
+    c.handle(&json!({"op": "task_plan", "task": id, "plan": {"plan": "first try", "steps": [{"do": "haggle"}]}}));
+    let ok = c.handle(&json!({"op": "task_plan", "task": id, "plan": {"steps": [{"tell": "Report sent"}]}}));
+    assert_eq!(ok["tree"]["status"], "done", "{ok}");
+    let notes = c.handle(&json!({"op": "work_notes", "unreviewed": true}))["notes"].clone();
+    assert_eq!(notes.as_array().unwrap().len(), 1, "{notes}");
+    let note = &notes[0];
+    assert_eq!(note["outcome"], "done");
+    assert!(note["broke"][0].as_str().unwrap().contains("unknown verb"), "{note}");
+    assert!(note["fixed_by"][0].as_str().unwrap().contains("new plan"), "{note}");
+    assert!(note["not_checked"][0].as_str().unwrap().contains("no step of the plan checked it"), "{note}");
+    // The next piece of work in the same family gets the note with its brief.
+    c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Send the mileage report", "category": "office"}}));
+    let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
+    let needs = evs.iter().rev().find(|e| e["kind"] == "task.needs_plan").unwrap();
+    assert_eq!(needs["data"]["notes"][0]["title"], "Send the fuel report", "{needs}");
+    // An unrelated category doesn't.
+    c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Find a load", "category": "freight"}}));
+    let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
+    let needs = evs.iter().rev().find(|e| e["kind"] == "task.needs_plan").unwrap();
+    assert!(needs["data"]["notes"].as_array().unwrap().is_empty(), "{needs}");
+    // Once looked back over, a note isn't offered for review again; only work notes can be marked.
+    let nid = note["id"].as_str().unwrap();
+    assert_eq!(c.handle(&json!({"op": "work_notes_reviewed", "ids": [nid, id]}))["marked"], 1);
+    assert!(c.handle(&json!({"op": "work_notes", "unreviewed": true}))["notes"].as_array().unwrap().is_empty());
+    // Subtasks don't each write one: only the whole piece of work does, with the human's answers in it.
+    let r = c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Pick a lane", "category": "freight", "subtasks": [
+        {"key": "pick", "title": "Which lane?", "kind": "decision", "ask": {"opts": ["Dallas", "Atlanta"]}}]}}));
+    let pick = waiting_task(&c, "Which lane?");
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": pick["plan_id"], "text": "Atlanta"}));
+    let tree = c.handle(&json!({"op": "task", "task": r["task"]}))["tree"].clone();
+    assert_eq!(tree["status"], "done", "{tree:#}");
+    let all = c.handle(&json!({"op": "work_notes"}))["notes"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1]["human_answers"][0]["answer"], "Atlanta", "{:?}", all[1]);
+}
+
+#[test]
+fn dedicated_machine_runs_local_plans_on_its_own() {
+    // docs/DEDICATED.md: on a machine that holds nothing personal, the AI's Local plans run without an OK, and a second
+    // look is shown with the plan instead of holding it. What speaks for the human or rests on outside information
+    // still asks.
+    let mem = Memory::in_memory();
+    let sure = json!({"confidence": 0.95, "consequences": ["the fan gets quieter"], "outcomes": [{"if": "it's too slow", "then": "set it back"}]});
+    let unsure = json!({"confidence": 0.4, "consequences": ["the fan gets quieter"], "outcomes": [{"if": "it's too slow", "then": "set it back"}],
+                        "unknowns": ["whether the battery profile exists here"]});
+    let local = |assess: &Value| json!({"plan": "quiet", "assess": assess, "steps": [
+        {"do": "set", "what": "power.profile", "to": "power-saver"},
+        {"do": "run", "program": "make", "args": ["build"]}]});
+    // Elsewhere, both wait for the human.
+    assert!(engine::check_on(&local(&sure), &mem, "ai", 0.8, None, false).needs_approval);
+    // Dedicated: they run, even with a second look raised; the look stays in the report for the human to see.
+    let r = engine::check_on(&local(&sure), &mem, "ai", 0.8, None, true);
+    assert!(r.ok && !r.needs_approval, "{:?}", r.errors);
+    let r = engine::check_on(&local(&unsure), &mem, "ai", 0.8, Some("a first-time situation"), false);
+    assert!(r.needs_approval);
+    let mut first = local(&unsure);
+    first["assess"]["research"] = json!(["read the power docs"]);
+    let r = engine::check_on(&first, &mem, "ai", 0.8, Some("a first-time situation"), true);
+    assert!(!r.needs_approval && r.review.len() == 3, "{:?}", r.review);
+    // A human's own plan never asked and still doesn't.
+    assert!(!engine::check_on(&local(&sure), &mem, "human", 0.8, None, true).needs_approval);
+    // Still asked on a dedicated machine: answering an invite, turning on a rule, sending, and anything resting on
+    // outside information.
+    for step in [json!({"do": "answer_invite", "id": "inv1", "answer": "accept"}),
+                 json!({"do": "enable_rule", "name": "night fan"}),
+                 json!({"do": "send_email", "to": "dana@example.com", "subject": "hi", "text": "hello"})] {
+        let plan = json!({"plan": "p", "assess": sure, "steps": [step.clone()]});
+        assert!(engine::check_on(&plan, &mem, "ai", 0.8, None, true).needs_approval, "{step}");
+    }
+    let mut outside = local(&sure);
+    outside["taint"] = json!("outside");
+    outside["reasoning"] = json!({"facts": []});
+    let r = engine::check_on(&outside, &mem, "ai", 0.8, None, true);
+    assert!(r.outside && r.needs_approval);
+    let waits = json!({"plan": "after Dana", "assess": sure, "steps": [
+        {"wait": "message.received", "max": "1d"}, {"do": "set", "what": "power.profile", "to": "power-saver"}]});
+    assert!(engine::check_on(&waits, &mem, "ai", 0.8, None, true).needs_approval);
+    // A mixed plan: the Local step is covered, the send still holds the whole plan, second look included.
+    let mixed = json!({"plan": "m", "assess": unsure, "steps": [
+        {"do": "set", "what": "power.profile", "to": "power-saver"},
+        {"do": "send_email", "to": "dana@example.com", "subject": "hi", "text": "hello"}]});
+    let r = engine::check_on(&mixed, &mem, "ai", 0.8, None, true);
+    assert!(r.needs_approval);
+    assert_eq!(r.effects.iter().filter(|e| e["covered"] == false).count(), 1);
+    // What the separate checker raised (PR 49) still holds a plan on a dedicated machine.
+    let mut checked = local(&sure);
+    checked["second_look"] = json!({"concerns": ["the rate in the plan doesn't match the email"]});
+    let r = engine::check_on(&checked, &mem, "ai", 0.8, None, true);
+    assert!(r.needs_approval, "{:?}", r.review);
+}
+
+#[test]
+fn paying_on_a_site_is_asked_every_time_and_sending_can_be_trusted() {
+    // Dec 21 (item 11): the browser stops where the human would be committed. Paying, a card or password, signing in
+    // or up and accepting terms are asked about every time: "always" doesn't cover them, even on a trusted site.
+    let (c, _fake) = core();
+    let assess = json!({"confidence": 0.9, "consequences": ["an order is placed"], "outcomes": [{"if": "it fails", "then": "tell the human"}]});
+    let plan = |commit: &str| json!({"plan": "order", "assess": assess, "steps": [{"do": "browse", "site": "https://shop.example", "op": "click",
+                                                                                 "tab": "T1", "target": "Place order", "commit": commit}]});
+    let r = c.submit(&plan("pays"), "ai");
+    assert_eq!(r["result"]["status"], "waiting:answer", "{r}");
+    assert!(r["result"]["wait"]["question"].as_str().unwrap().contains("would pay"), "{r}");
+    let id = r["result"]["plan_id"].as_str().unwrap().to_string();
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": id, "text": "yes, always"}));
+    assert!(!c.mem.mandates().iter().any(|(v, _)| v == "browse"), "no standing OK for paying");
+    assert_eq!(c.submit(&plan("pays"), "ai")["result"]["status"], "waiting:answer", "asked again");
+    // Sending can be trusted per site, as before.
+    let id = c.submit(&plan("sends"), "ai")["result"]["plan_id"].as_str().unwrap().to_string();
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": id, "text": "yes, always"}));
+    assert_eq!(c.submit(&plan("sends"), "ai")["result"]["status"], "done");
+    // And that trust still doesn't reach paying.
+    assert_eq!(c.submit(&plan("pays"), "ai")["result"]["status"], "waiting:answer");
 }

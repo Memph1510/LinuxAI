@@ -59,12 +59,14 @@ pub const VERBS: &[VerbSpec] = &[
               using the same field names as email claims." },
     VerbSpec { name: "browse", organ: "browser",
         args: &[("site", true), ("op", true), ("tab", false), ("url", false), ("ref", false), ("target", false), ("selector", false),
-                ("text", false), ("enter", false), ("key", false)],
+                ("text", false), ("enter", false), ("key", false), ("commit", false)],
         effect: Effect::External, target: "site", explain: "{op} on {site}",
-        doc: "Act on a web page where it reaches the site: click, type or a key in your own tab, or open an address that \
-              carries data (a query or fragment) while working on outside information. The first time per site needs \
-              the human's OK; if they say always, the browser tool acts on that site directly after. site: the page's \
-              origin (\"https://dat.com\"); op: click | type | key | go | open; the rest as in the browser tool." },
+        doc: "Act on a web page where the browser tool stopped: a step that would commit the human (the browser says which, \
+              as commit: pays, card, password, signs_in, signs_up, terms, sends, books, deletes or unsure), or, while \
+              working on outside information, a click, typing, key or an address that carries data. Pays, card, \
+              password, signs_in, signs_up and terms are asked every time; for the rest, if the human says always, the \
+              browser tool does that on that site directly after. site: the page's origin (\"https://dat.com\"); op: \
+              click | type | key | go | open; commit: as the browser named it; the rest as in the browser tool." },
     VerbSpec { name: "drive", organ: "compositor",
         args: &[("app", true), ("op", true), ("x", false), ("y", false), ("to_x", false), ("to_y", false), ("button", false),
                 ("count", false), ("dx", false), ("dy", false), ("key", false), ("text", false), ("window", false)],

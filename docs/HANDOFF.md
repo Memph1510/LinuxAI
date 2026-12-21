@@ -182,6 +182,10 @@ and CSV to Excel, and lists recent changes across files, windows, pages and plan
 
 **The AI's own workbench (draft, Dec 2026):** the `bench` tool gives the AI a private folder per job (`~/.local/share/linuxai/bench/<name>/`) where it writes, builds and tests without asking. Its commands run in the usual bubblewrap sandbox with only the bench writable (and HOME), no network unless the human opens that bench to it, and nothing leaves except through `deliver`, which the human approves like any write. Behind the scenes it can build but not deliver or go online. See docs/WORKBENCH.md.
 
+**A dedicated machine (draft, Dec 2026):** the install image ships `/etc/linuxai/dedicated`, which loosens the safeguards for a machine with nothing personal on it, so the AI works the way the Claude app does: auto mode, the AI's own local plans run without asking, benches online and able to read the human's files with keys hidden, deliver and replace without asking, looks on, and the same behind the scenes. Sends, payments, invites, rules and anything resting on outside information still ask. Deleting the file turns it off. See docs/DEDICATED.md.
+
+**The browser stops where the human would be committed (draft, Dec 2026):** the AI clicks and types freely; `core/src/commit.rs` stops it at paying, a card or password, signing in or up and accepting terms (asked every time, "always" doesn't cover them), and at sending, booking, deleting or an unclear form (first time per site). See docs/BROWSER.md.
+
 **Artifacts in the conversation (draft, Dec 2026):** the `artifact` tool makes a page, drawing or write-up that shows up in the conversation as a card and opens beside it (Made for you), kept with every version in `~/Artifacts/<name>/`. Pages run in a locked box: a sandboxed frame whose calls on the Workspace channel are dropped (only the page's own top-level script is honored), and a Workspace tab the browser organ keeps off the network entirely. See docs/ARTIFACTS.md.
 
 **The Workspace is chat-first (draft, Dec 2026):** the conversation runs as the human's user service `linuxai-conversation` (`cortex converse`), and the Workspace page shows it beside a files view and a document view. The agent's words, work and confirmations go to the page through `ui.set_backend`, so the terminal and the page share one code path. The browser organ's `talk` op forwards only six operations to the conversation's socket. See docs/VIEWS.md. Boot check: image/vmcheck/talk.py.
@@ -325,6 +329,7 @@ agreement stays unconfirmed until the human confirms it. Synthetic only; no live
 | `LINUXAI_FOLD_HOURS` | `24` | a repeat of a situation within this window folds into the earlier message |
 | `LINUXAI_AI_USER` | `linuxai-ai` | the AI's own account(s): a connection from one never speaks for the human |
 | `LINUXAI_AUTHSERV_ID` | none | your mail server's name in its Authentication-Results headers; required by `linuxai-mail` (else no sender is verified) |
+| `LINUXAI_DEDICATED` | the file `/etc/linuxai/dedicated` | `1`: a dedicated machine (DEDICATED.md); `0`: not, even with the file |
 | `LINUXAI_REHEARSAL` | off | `1`: record actions, perform none (incl. sending email) |
 | `LINUXAI_RULE_MAX_PER_MINUTE` | `10` | the rule loop guard |
 | `LINUXAI_IMAP_*` | none | incoming mail (`/etc/linuxai/mail.env`) |

@@ -72,6 +72,18 @@ def agreement_lines(checked: list[dict]) -> str:
     return " ".join(out)
 
 
+def render_playbooks(chain: list[dict] | None) -> str:
+    """Playbooks as the AI reads them, broadest first, each with the lessons already found wrong in it."""
+    out = []
+    for p in chain or []:
+        text = f"=== {p['category']} ===\n{p.get('text') or ''}".rstrip()
+        if p.get("mistakes"):
+            text += ("\nFound wrong before (don't learn these again unless new evidence says otherwise):\n"
+                     + "\n".join(f"- {m.get('text')} (why: {m.get('why')})" for m in p["mistakes"]))
+        out.append(text)
+    return "\n\n".join(out)
+
+
 class Mind:
     def __init__(self, agent: Any, core: Any, strategy: str | None = None, clock: Callable[[], float] = time.time,
                  batch_secs: float | None = None, state: Path | str | None = None):
@@ -91,6 +103,10 @@ class Mind:
         self.told_failing = False
         # The last event handled: after a restart (of the core or the mind) the mind picks up after it.
         self.cursor: int | None = None
+        # Looking back (ACC's check-in, Hermes's periodic review): at quiet times, at most every few hours, the mind
+        # reads the core's notes on finished work for lessons the cases missed. Nothing for the human to do.
+        self.review_secs = float(os.environ.get("LINUXAI_MIND_REVIEW", str(6 * 3600)))
+        self.review_at = self.clock() + self.review_secs
         self.state = Path(state) if state else None
         self._load()
 
@@ -105,6 +121,8 @@ class Mind:
         self.mail_queue, self.reflect_queue = s.get("mail") or [], s.get("reflect") or []
         self.redo, self.cursor = s.get("redo") or [], s.get("cursor")
         self.failures, self.retry_at = s.get("failures") or 0, s.get("retry_at") or 0.0
+        if s.get("review_at") is not None:
+            self.review_at = s["review_at"]
         if self.mail_queue or self.reflect_queue:
             self.queued_since = s["queued_since"] if s.get("queued_since") is not None else self.clock()
 
@@ -115,7 +133,7 @@ class Mind:
         tmp = self.state.with_suffix(".tmp")
         tmp.write_text(json.dumps({"mail": self.mail_queue, "reflect": self.reflect_queue, "redo": self.redo,
                                    "cursor": self.cursor, "queued_since": self.queued_since, "failures": self.failures,
-                                   "retry_at": self.retry_at}, default=str))
+                                   "retry_at": self.retry_at, "review_at": self.review_at}, default=str))
         tmp.replace(self.state)
 
     def _backoff(self, tries: int) -> float:
@@ -189,6 +207,9 @@ class Mind:
                 self._failed(f"'{r['ev'].get('kind')}'", e)
         if self.queued_since is not None and now - self.queued_since >= self.batch_secs and now >= self.retry_at:
             self.flush()
+        if self.strategy != "full" and now >= self.review_at and self.queued_since is None and not self.redo \
+                and now >= self.retry_at:
+            self.look_back()
         self.save()
 
     def flush(self) -> None:
@@ -233,7 +254,7 @@ class Mind:
     def _playbooks(self, category: str | None) -> str:
         r = self.core.request("playbook", category=category or "general")
         chain = r.get("chain") or []
-        return "\n\n".join(f"=== {p['category']} ===\n{p['text']}" for p in chain) or "(no playbook yet)"
+        return render_playbooks(chain) or "(no playbook yet)"
 
     def _cases(self, category: str | None, last: int = 5) -> str:
         if not category:
@@ -273,8 +294,12 @@ class Mind:
 
     # ---- work the human asked for -------------------------------------------------------------------
     def plan_task(self, d: dict) -> None:
-        books = "\n\n".join(f"=== {p['category']} ===\n{p['text']}" for p in d.get("playbooks") or []) or "(no playbook yet)"
+        books = render_playbooks(d.get("playbooks")) or "(no playbook yet)"
         cases = "" if self.strategy == "full" else f"Similar past cases: {self._cases(d.get('category'))}\n\n"
+        notes = d.get("notes") or []
+        if notes:
+            cases += ("Notes on earlier work like this (what broke, what fixed it, what the human answered):\n"
+                      + "\n".join(f"- {json.dumps(n, default=str)[:800]}" for n in notes) + "\n\n")
         self._run(f"[system] Task {d.get('task')} needs a plan: {d.get('title')}\n"
                   f"Category: {d.get('category')}\nContext: {json.dumps(d.get('context') or {})}\n"
                   + (f"Problem with the last plan: {d['problem']}\n" if d.get("problem") else "")
@@ -306,8 +331,37 @@ class Mind:
                          f"  error: {d.get('error')}\n  steps: {json.dumps(tree, default=str)[:2500]}")
         self._run("[system] Finished work to learn from (bookkeeping, nothing to do for the human):\n" + "\n".join(parts)
                   + "\n\nFor each: record the case (record_case) and give feedback on the playbook points you relied on "
-                    "(playbook_feedback). Edit a playbook only if something new was learned (small edits). Be brief.",
+                    "(playbook_feedback). Edit a playbook only if something new was learned (small edits). If a point "
+                    "proved wrong, revise or retire it with wrong: {why, evidence} so it isn't learned again. Be brief.",
                   effort="low")
+
+    REVIEW_MIN_NOTES = 3
+
+    def look_back(self) -> None:
+        """A quiet moment: look back over the core's notes on recent work for lessons that weren't kept. Only when
+        there are enough new notes to be worth a turn; the notes are marked once the turn completes."""
+        self.review_at = self.clock() + self.review_secs
+        try:
+            notes = self.core.request("work_notes", unreviewed=True, limit=20).get("notes") or []
+        except Exception as e:  # noqa: BLE001 - nothing lost: the notes stay unreviewed for next time
+            print(f"linuxai mind: couldn't read the work notes ({e}); next look in {int(self.review_secs)}s", flush=True)
+            return
+        if len(notes) < self.REVIEW_MIN_NOTES:
+            return
+        lines = "\n".join(f"- {json.dumps(n, default=str)[:1500]}" for n in notes)
+        try:
+            self._run("[system] Looking back (bookkeeping, nothing to do for the human). Notes the core kept on recent "
+                      "work, as it saw it: what broke on the way, what fixed it, what the human answered, what wasn't "
+                      f"checked:\n{lines}\n\nLook for a lesson that isn't in the playbooks yet: the same thing breaking "
+                      "twice, a fix that worked, a preference the human showed in an answer. For each one you find, make a "
+                      "small playbook edit (edit_playbook; read_playbook first) with the notes as evidence. If a point "
+                      "turned out wrong, revise or retire it. Most of the time there is nothing to change: then just end. "
+                      "Be brief.",
+                      effort="low", outside=any(n.get("trust") == "outside" for n in notes))
+        except Exception as e:  # noqa: BLE001 - kept: the notes stay unreviewed and are looked at next time
+            self._failed("a look back over recent work", e)
+            return
+        self.core.request("work_notes_reviewed", ids=[n["id"] for n in notes if n.get("id")])
 
     # ---- pages being watched ------------------------------------------------------------------------
     def on_watch(self, d: dict) -> None:

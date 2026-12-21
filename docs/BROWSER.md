@@ -33,6 +33,31 @@ Page text and screenshots are labeled outside information, like email: anything 
 page is labeled outside, must cite the facts it relies on, and acting on the outside world from it needs your OK.
 The AI doesn't submit forms that spend money, send messages or accept terms for you without your OK.
 
+## Where the AI stops (Dec 21)
+
+The AI browses, searches, fills in and clicks on its own. It used to ask the first time it clicked or typed on each
+site; now the browser stops it at the point where you'd be committed (`core/src/commit.rs`), tells it which, and it
+asks you with a `browse` plan naming that step.
+
+| Stop | Asked |
+|---|---|
+| Paying, ordering, subscribing, donating, moving money (and any unclear button on a checkout or payment page) | Every time |
+| Typing into a card, bank or security-code field, or a password field | Every time |
+| Signing in, creating an account, accepting terms or consent | Every time |
+| Sending a message or posting | First time per site; "always" covers that site |
+| Booking, reserving, confirming, accepting (a load, an offer), bidding, applying | First time per site |
+| Deleting, or cancelling a subscription, order, booking or account | First time per site |
+| Submitting a form whose purpose it can't tell | First time per site |
+
+The browser decides from the element itself: its words, its field type and autocomplete hints, whether it submits
+a form and what that form's buttons say, and whether the page is a checkout. Links only take it to another page, so
+they never stop it; searches, filters, "Next", "Continue" and "Add to cart" don't either. Page text can only make
+it stop sooner. When the core carries out an approved step that turns out to be a stop that's asked every time, it
+does so only if the plan named that stop, so you were asked about paying, not just about the site.
+
+After the AI has seen email, messages, files or other outside information in a turn, acting on a site you haven't
+trusted still needs your OK first, as before (review H4). Reading web pages alone doesn't count for that.
+
 ## Why this setup (research, 2026-11)
 
 - The common approaches are: attach an agent to your own browser over CDP (direct, but Chrome 136+ refuses
