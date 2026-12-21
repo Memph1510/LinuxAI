@@ -873,7 +873,7 @@ def test_shared_browser_through_the_ai_tool(env, live_core, tmp_path):
         # that commits the human (paying, signing in, agreeing to terms...). (As root, the core's own account, nothing
         # is gated: that's the core carrying out approvals.)
         out, _ = tb.execute("browser", {"op": "click", "tab": tab, "target": "Go"})
-        assert "`browse` verb" not in out and "ok " in out, out
+        assert "`browse` verb" not in out and "Gook" in out, out  # "Go" button text, then the "ok " it appended
         if os.geteuid() != 0:
             shop = tmp_path / "shop.html"
             shop.write_text("<title>Cart</title><form action='/buy'><button>Place order</button></form>")
