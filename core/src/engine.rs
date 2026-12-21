@@ -491,8 +491,31 @@ pub fn check(plan: &Value, mem: &Memory, source: &str, threshold: f64) -> Report
 
 const ASSESS_HELP: &str = "before acting, assess it: add \"assess\": {\"confidence\": 0-1, \"consequences\": [what this will cause], \"outcomes\": [{\"if\": what might happen, \"then\": what you'd do}], \"unknowns\": [what you don't know yet], \"research\": what you looked into, \"verify\": [what the plan's own steps check about the result, if any]}";
 
+/// Whether this is a dedicated machine (docs/DEDICATED.md): one that holds nothing personal, where the human wants the
+/// AI to work the way the Claude app does. `LINUXAI_DEDICATED=1` or `0` decides; without it, the file
+/// /etc/linuxai/dedicated (shipped in the image, the human's to delete) turns it on.
+pub fn dedicated() -> bool {
+    match std::env::var("LINUXAI_DEDICATED") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true"),
+        Err(_) => std::path::Path::new("/etc/linuxai/dedicated").exists(),
+    }
+}
+
+/// Local verbs that still ask on a dedicated machine: answering an invite speaks for the human to someone else, and
+/// turning on a rule hands the AI a standing permission of its own making.
+const ASKS_ON_DEDICATED: &[&str] = &["answer_invite", "enable_rule"];
+
 /// `novelty` is Some(reason) when the plan is a first-time situation (decided by the core from playbooks and cases).
 pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, novelty: Option<&str>) -> Report {
+    check_on(plan, mem, source, threshold, novelty, dedicated())
+}
+
+/// `check_with` with the dedicated-machine setting given, not read (tests, and anywhere it's already known).
+/// On a dedicated machine, a plan that doesn't rest on outside information runs its Local effects (power, services,
+/// programs, the human's own calendar) on its own, and a second look (low confidence, unknowns, a first time) is
+/// shown with the plan but doesn't hold it. External and Money effects, answering invites, turning on rules, and
+/// anything resting on outside information still ask, as everywhere.
+pub fn check_on(plan: &Value, mem: &Memory, source: &str, threshold: f64, novelty: Option<&str>, dedicated: bool) -> Report {
     let mut r = Report::default();
     let steps = match plan.get("steps") {
         Some(Value::Array(s)) => s.clone(),
@@ -520,6 +543,15 @@ pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, nove
     }
     check_block(&steps, "steps", &mut defined, &mandates, &mut r, 0);
     let ai = source == "ai";
+    let local_only = dedicated && !outside;
+    if local_only {
+        for e in r.effects.iter_mut() {
+            let verb = e["verb"].as_str().unwrap_or("");
+            if e["effect"] == "local" && !ASKS_ON_DEDICATED.contains(&verb) {
+                e["covered"] = json!(true);
+            }
+        }
+    }
     let has_effects = r.effects.iter().any(|e| e["effect"] != "internal");
     let uncovered = r.effects.iter().any(|e| e["covered"] == false);
     if ai && has_effects {
@@ -542,15 +574,21 @@ pub fn check_with(plan: &Value, mem: &Memory, source: &str, threshold: f64, nove
             }
         }
     }
+    let mut checker_open = false;
     if ai && has_effects {
         // A separate checker looked at this plan (ACC: builder and reviewer) and something it raised is still open:
         // the human sees it with the plan, even where they've said the AI may do this kind of thing on its own.
         let open = second_look_concerns(plan);
         if !open.is_empty() {
+            checker_open = true;
             r.review.push(format!("a separate check of the plan raised: {}", open.join("; ")));
         }
     }
-    r.needs_approval = ai && (uncovered || !r.review.is_empty());
+    // A second look holds the plan for the human, except on a dedicated machine where everything it would do is
+    // already covered: there it's shown with the plan (and in the journal) and the plan goes ahead. What the separate
+    // checker raised always holds it.
+    let review_holds = !r.review.is_empty() && (!local_only || uncovered || checker_open);
+    r.needs_approval = ai && (uncovered || review_holds);
     r.ok = r.errors.is_empty();
     r
 }
@@ -751,11 +789,21 @@ fn check_do(verb: &str, m: &Map<String, Value>, at: &str, mandates: &[(String, S
     }
     let target = m.get(spec.target).map(display).unwrap_or_default();
     let args = Value::Object(m.clone());
-    let text = verbs::explain(spec, &args);
-    let is_covered = spec.effect == Effect::Internal || covered(mandates, verb, &target);
+    let mut text = verbs::explain(spec, &args);
+    let mut is_covered = spec.effect == Effect::Internal || covered(mandates, verb, &target);
+    // A browser step that pays, enters a card or password, signs in or up, or accepts terms is asked about every time,
+    // and "always" doesn't cover it (docs/BROWSER.md, Dec 21). The browser tells the AI which it is.
+    let commit = if verb == "browse" { m.get("commit").and_then(Value::as_str).and_then(crate::commit::Commit::from_name) } else { None };
+    let every_time = commit.map(|c| c.hard()).unwrap_or(false);
+    if let Some(c) = commit {
+        text = format!("{text} (it {})", c.says());
+    }
+    if every_time {
+        is_covered = false;
+    }
     r.explain.push(format!("{pad}{text}"));
     r.effects.push(json!({"at": at, "verb": verb, "target": target, "effect": spec.effect.name(),
-                          "explain": text, "covered": is_covered}));
+                          "explain": text, "covered": is_covered, "every_time": every_time}));
 }
 
 fn short(v: &Value) -> String {
@@ -939,7 +987,7 @@ pub fn answer(exec: &mut Exec, text: &str, by: &str, ctx: &Ctx) {
             if always {
                 // Trust learned from conversation: these kinds of actions no longer need asking.
                 for e in exec.wait["effects"].as_array().cloned().unwrap_or_default() {
-                    if e["effect"] != "internal" && e["covered"] == false {
+                    if e["effect"] != "internal" && e["covered"] == false && e["every_time"] != true {
                         // "Always" covers the value the human saw. A target that's a variable or a pattern ("$broker",
                         // "s*") could become anything later, so this yes counts for this plan only.
                         if !literal_target(&display(&e["target"])) {
@@ -1444,6 +1492,7 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
         "unschedule" => crate::calendar::cancel(ctx.mem, ctx.bus, args["id"].as_str().unwrap_or("")),
         "reschedule" => crate::calendar::change(ctx.mem, ctx.bus, args["id"].as_str().unwrap_or(""), &args),
         "answer_invite" => crate::calendar::answer_invite(ctx.mem, ctx.bus, args["id"].as_str().unwrap_or(""), args["answer"].as_str().unwrap_or(""), "ai"),
+        "delete_email" => crate::mailsort::sort_stored(ctx.mem, ctx.bus, None, args["message"].as_str().unwrap_or(""), "trash", None, "plan"),
         // Rehearsal records it without sending, like every other action.
         "send_email" if std::env::var("LINUXAI_REHEARSAL").map(|v| v == "1").unwrap_or(false) =>
             Ok(json!({"rehearsal": true, "verb": verb, "args": args})),

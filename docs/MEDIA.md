@@ -43,7 +43,7 @@ or MKV). A photo keeps its look in the labels even without exiftool.
   reads it back.
 
 Settings (`~/.config/linuxai/env`): `LINUXAI_LOOK=on` lets photos and videos go to the model for a look,
-`LINUXAI_LOOK=local` (the default) keeps to transcripts made here, `LINUXAI_LOOK=off` stops the looker; `LINUXAI_LOOK_DIRS=~/Pictures:~/Videos`
+`LINUXAI_LOOK=local` (the default; on a dedicated machine, docs/DEDICATED.md, looks are on in conversation and the watcher keeps to `local`) keeps to transcripts made here, `LINUXAI_LOOK=off` stops the looker; `LINUXAI_LOOK_DIRS=~/Pictures:~/Videos`
 picks the folders; `LINUXAI_LOOK_DAILY` the daily limit; `LINUXAI_LOOK_MODEL` the model, if the table doesn't set it.
 A video over 8 GB isn't transcribed on its own: ask for it.
 
