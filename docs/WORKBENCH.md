@@ -27,7 +27,8 @@ What leaves a bench asks you first, like any other write: you see where it goes,
 file it would replace. Nothing is delivered through a link in the destination (a link there would send the file
 somewhere you didn't approve), and links inside the bench aren't delivered at all. What it delivers is labelled as made by the AI, with its note (docs/FILES.md).
 
-These two ask in every mode, auto included: opening a bench to the internet and delivering into your folders
+On a dedicated machine (docs/DEDICATED.md) every bench starts online, can read your files with keys and logins
+hidden, and delivers without asking. Otherwise, these two ask in every mode, auto included: opening a bench to the internet and delivering into your folders
 always wait for your yes. A list of standing permissions (just this once, for this turn, for this bench, and so on)
 may come later; it plugs in at one place, `Toolbox._granted`, and until then there are none.
 
