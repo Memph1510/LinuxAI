@@ -56,7 +56,7 @@ pub fn table(mem: &Memory) -> Value {
         let (value, from) = effective(mem, job).unwrap_or_default();
         json!({"job": job, "what": what, "uses": value, "from": from, "env": var, "default": default})
     }).collect();
-    json!({"ok": true, "jobs": jobs})
+    json!({"ok": true, "jobs": jobs, "record": record(mem)})
 }
 
 fn check(job: &str, v: &str) -> Result<(), String> {
@@ -95,6 +95,86 @@ pub fn set(mem: &Memory, bus: &Bus, job: &str, value: &str) -> Value {
     let after = effective(mem, job);
     bus.emit(mem, "models.changed", json!({"job": job, "was": before, "now": after.as_ref().map(|a| &a.0), "from": after.as_ref().map(|a| a.1)}));
     json!({"ok": true, "job": job, "uses": after.as_ref().map(|a| &a.0), "from": after.map(|a| a.1)})
+}
+
+// ---------------------------------------------------------------------------------------------
+// Track record: how each model has done at each job, so the AI can suggest a change (never make one)
+// ---------------------------------------------------------------------------------------------
+
+const RECORD_ID: &str = "obj:settings/model_record";
+/// Turns a model needs at a job before its record counts.
+pub const RECORD_MIN_TURNS: u64 = 20;
+/// How much more reliable another model must have been before it's worth asking the human.
+pub const RECORD_MARGIN: f64 = 0.10;
+/// At most one suggestion per job in this long.
+pub const SUGGEST_EVERY_SECS: f64 = 30.0 * 86400.0;
+/// Older turns count less: past this many, a model's counts are halved.
+const RECORD_KEEP: u64 = 400;
+
+fn record_of(mem: &Memory) -> Value {
+    mem.object(RECORD_ID).map(|mut o| {
+        if let Value::Object(m) = &mut o {
+            m.remove("id");
+            m.remove("type");
+        }
+        o
+    }).unwrap_or_else(|| json!({"jobs": {}, "suggested": {}}))
+}
+
+/// The record as people read it: for each job, each model seen doing it, with how often its turns completed.
+pub fn record(mem: &Memory) -> Value {
+    let r = record_of(mem);
+    let mut out = Map::new();
+    for (job, models) in r["jobs"].as_object().into_iter().flatten() {
+        let list: Vec<Value> = models.as_object().into_iter().flatten().map(|(model, x)| {
+            let (n, ok) = (x["turns"].as_u64().unwrap_or(0), x["ok"].as_u64().unwrap_or(0));
+            json!({"model": model, "turns": n, "completed": ok,
+                   "reliability": if n > 0 { (ok as f64 / n as f64 * 100.0).round() / 100.0 } else { 0.0 },
+                   "tokens_per_turn": x["tokens"].as_u64().unwrap_or(0).checked_div(n).unwrap_or(0)})
+        }).collect();
+        out.insert(job.clone(), json!(list));
+    }
+    Value::Object(out)
+}
+
+/// One turn of a model at a job: did it complete, and how many tokens. Returns a suggestion when another model
+/// seen at this job has clearly done better than the one the table uses: (better model, its reliability, the
+/// current one's). Only models actually seen at the job count, and a job gets at most one suggestion a month.
+pub fn record_turn(mem: &Memory, job: &str, model: &str, ok: bool, tokens: u64, now: f64) -> Result<Option<(String, f64, f64)>, String> {
+    if !JOBS.iter().any(|j| j.0 == job) || job == "thinking_effort" {
+        return Err(format!("no model job {job:?}"));
+    }
+    let model = model.trim();
+    if model.is_empty() || model.len() > 200 || model.chars().any(|c| c.is_control()) {
+        return Err("that doesn't look like a model name".into());
+    }
+    let mut r = record_of(mem);
+    let x = &mut r["jobs"][job][model];
+    let (mut n, mut k, mut t) = (x["turns"].as_u64().unwrap_or(0) + 1, x["ok"].as_u64().unwrap_or(0) + ok as u64,
+                                 x["tokens"].as_u64().unwrap_or(0) + tokens);
+    if n > RECORD_KEEP {
+        (n, k, t) = (n / 2, k / 2, t / 2);
+    }
+    *x = json!({"turns": n, "ok": k, "tokens": t, "last": now});
+    let current = effective(mem, job).map(|(v, _)| v).unwrap_or_default();
+    let rate = |m: &Value| {
+        let n = m["turns"].as_u64().unwrap_or(0);
+        (n >= RECORD_MIN_TURNS).then(|| m["ok"].as_u64().unwrap_or(0) as f64 / n as f64)
+    };
+    let mut suggestion = None;
+    let recent = r["suggested"][job].as_f64().map(|at| now - at < SUGGEST_EVERY_SECS).unwrap_or(false);
+    if let (false, Some(cur)) = (recent, rate(&r["jobs"][job][current.as_str()])) {
+        let best = r["jobs"][job].as_object().into_iter().flatten()
+            .filter(|(m, _)| **m != current)
+            .filter_map(|(m, v)| rate(v).map(|x| (m.clone(), x)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((m, better)) = best.filter(|(_, b)| *b - cur >= RECORD_MARGIN) {
+            r["suggested"][job] = json!(now);
+            suggestion = Some((m, better, cur));
+        }
+    }
+    mem.put_object_with_id(RECORD_ID, "settings", &r);
+    Ok(suggestion)
 }
 
 /// Organs outside the core process ask it (a short request on the default socket).

@@ -484,6 +484,47 @@ fn a_failure_stops_what_depends_on_it() {
 }
 
 #[test]
+fn a_model_that_does_clearly_better_is_suggested_and_only_the_humans_yes_switches() {
+    let turn = |c: &Arc<Core>, model: &str, ok: bool| c.handle(&json!({"op": "model_turn", "job": "reading_email", "model": model, "ok": ok, "tokens": 1000}));
+    let waiting_ask = |c: &Arc<Core>| c.handle(&json!({"op": "waiting"}))["plans"].as_array().unwrap().iter()
+        .find(|p| p["wait"]["question"].as_str().unwrap_or("").contains("Switch reading_email")).cloned();
+    for relayed in [true, false] {
+        let (c, _) = core();
+        assert_eq!(c.handle(&json!({"op": "models_set", "source": "human", "job": "reading_email", "uses": "model-a"}))["ok"], true);
+        assert_eq!(turn(&c, "model-b", true)["ok"], true);
+        assert_eq!(c.handle(&json!({"op": "model_turn", "job": "nonsense", "model": "x", "ok": true}))["ok"], false);
+        // model-a finishes 14 of 20 turns, model-b 20 of 20 (it was used before the human changed the table).
+        for i in 0..20 {
+            assert!(turn(&c, "model-a", i < 14)["suggested"].is_null(), "not before both have enough turns");
+        }
+        for _ in 0..18 {
+            assert!(turn(&c, "model-b", true)["suggested"].is_null());
+        }
+        let r = turn(&c, "model-b", true);
+        assert!(r["suggested"]["plan_id"].is_string(), "{r}");
+        let rec = c.handle(&json!({"op": "models"}))["record"]["reading_email"].clone();
+        assert!(rec.as_array().unwrap().iter().any(|m| m["model"] == "model-a" && m["reliability"] == 0.7), "{rec}");
+        let ask = waiting_ask(&c).expect("the human is asked");
+        assert!(ask["wait"]["question"].as_str().unwrap().contains("model-b has finished 100%"), "{ask}");
+        // At most once a month per job.
+        for _ in 0..5 {
+            assert!(turn(&c, "model-b", true)["suggested"].is_null());
+        }
+        if relayed {
+            // The AI passing on a yes doesn't change the table: it's the human's.
+            c.handle(&json!({"op": "answer", "source": "ai", "plan_id": ask["plan_id"], "text": "yes"}));
+            assert_eq!(c.handle(&json!({"op": "models"}))["jobs"].as_array().unwrap().iter()
+                .find(|j| j["job"] == "reading_email").unwrap()["uses"], "model-a");
+        } else {
+            c.handle(&json!({"op": "answer", "source": "human", "plan_id": ask["plan_id"], "text": "yes"}));
+            let job = c.handle(&json!({"op": "models"}))["jobs"].as_array().unwrap().iter()
+                .find(|j| j["job"] == "reading_email").cloned().unwrap();
+            assert_eq!((job["uses"].as_str(), job["from"].as_str()), (Some("model-b"), Some("your choice")));
+        }
+    }
+}
+
+#[test]
 fn playbooks_are_markdown_files_with_history() {
     let (c, _, dir) = core_with_playbooks();
     assert_eq!(c.handle(&json!({"op": "playbook_put", "category": "../etc/passwd", "text": "x", "reason": "r"}))["ok"], false);

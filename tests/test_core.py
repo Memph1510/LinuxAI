@@ -235,6 +235,36 @@ class FakeClient:
         return FakeStream(self.script.pop(0))
 
 
+def test_each_turn_is_reported_for_the_models_track_record(env):
+    """ACC: picking models by track record. After every turn the core hears which model answered (the server may
+    have fallen back to another), whether the turn completed and its tokens; an interruption isn't the model's doing."""
+    cfg, mem, tb, _ = env
+    reports = []
+
+    class Core:
+        def request(self, op, **kw):
+            if op == "model_turn":
+                reports.append(kw)
+            if op == "waiting":
+                return {"plans": []}
+            if op == "threads":
+                return {"threads": []}
+            return {"ok": True, "verbs": []}
+
+    tb.core = Core()
+    msg = _msg([NS(type="text", text="Done.")], "end_turn")
+    msg.model = "model-b"
+    agent = Agent(cfg, mem, tb, client=FakeClient([msg]))
+    assert agent.turn("hello") is True
+    assert reports == [{"job": "thinking", "model": "model-b", "ok": True, "tokens": 15}], reports
+    agent.last_error = "interrupted"
+    agent._report_turn(10)
+    assert len(reports) == 1, "an interruption doesn't count against the model"
+    agent.last_error = "API error 529: overloaded"
+    agent._report_turn(10)
+    assert reports[-1]["ok"] is False and reports[-1]["model"] == "model-b"
+
+
 def test_agent_loop(env):
     cfg, mem, tb, tmp = env
     client = FakeClient([
