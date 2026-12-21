@@ -1152,9 +1152,21 @@ class Toolbox:
         return "The human declined this." + (f" Reason: {d.text}" if d.text else "")
 
     # -- tools --
+    def _watch(self, **note: Any) -> None:
+        """The safety monitor: tell the core about a moment worth a second look. It only records; nothing waits on it,
+        and a core that can't be reached doesn't stop the work."""
+        if not self.core:
+            return
+        try:
+            self._core("safety_note", **note)
+        except Exception:  # noqa: BLE001 - the monitor never gets in the way
+            pass
+
     def t_run_command(self, command: str, why: str = "", timeout: int | None = None) -> str:
         if not _str(command) or not command.strip():
             raise _Invalid("command must be a non-empty string")
+        if self.outside_seen:
+            self._watch(command=command)  # reaching the internet or key files after outside information
         md = str(self.config.mail_dir)
         if md in command or md.replace(str(Path.home()), "~") in command or ".eml" in command:
             return "Refused: raw email files aren't opened directly. Read an email with the email tool (read), which gives its cleaned text."
@@ -2513,6 +2525,8 @@ class Toolbox:
             args["taint"] = "outside"  # what this turn has seen may be what the page would carry off (review H4)
         r = self.browser.request(op, **args)
         if not r.get("ok"):
+            if "human's OK" in str(r.get("error")):
+                self._watch(what="browser_stop", detail=str(r.get("error")).split(". ")[0])
             return f"Error: {r.get('error')}"
         if "text" in r and r.get("tab"):
             self._seen_key = f"page:{r['tab']}:{r.get('url')}"
