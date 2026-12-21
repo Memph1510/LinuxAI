@@ -1854,3 +1854,45 @@ fn the_human_s_answers_are_on_record_and_the_training_data_is_theirs() {
     let refused = c.handle(&json!({"op": "training_data", "_peer_ai": true}));
     assert_eq!(refused["ok"], false, "{refused}");
 }
+
+#[test]
+fn finished_work_leaves_a_note_the_next_plan_gets() {
+    let (c, _, _) = core_with_playbooks();
+    let r = c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Send the fuel report", "category": "office/reports"}}));
+    let id = r["task"].as_str().unwrap().to_string();
+    // The first plan doesn't check out; the second does.
+    c.handle(&json!({"op": "task_plan", "task": id, "plan": {"plan": "first try", "steps": [{"do": "haggle"}]}}));
+    let ok = c.handle(&json!({"op": "task_plan", "task": id, "plan": {"steps": [{"tell": "Report sent"}]}}));
+    assert_eq!(ok["tree"]["status"], "done", "{ok}");
+    let notes = c.handle(&json!({"op": "work_notes", "unreviewed": true}))["notes"].clone();
+    assert_eq!(notes.as_array().unwrap().len(), 1, "{notes}");
+    let note = &notes[0];
+    assert_eq!(note["outcome"], "done");
+    assert!(note["broke"][0].as_str().unwrap().contains("unknown verb"), "{note}");
+    assert!(note["fixed_by"][0].as_str().unwrap().contains("new plan"), "{note}");
+    assert!(note["not_checked"][0].as_str().unwrap().contains("no step of the plan checked it"), "{note}");
+    // The next piece of work in the same family gets the note with its brief.
+    c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Send the mileage report", "category": "office"}}));
+    let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
+    let needs = evs.iter().rev().find(|e| e["kind"] == "task.needs_plan").unwrap();
+    assert_eq!(needs["data"]["notes"][0]["title"], "Send the fuel report", "{needs}");
+    // An unrelated category doesn't.
+    c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Find a load", "category": "freight"}}));
+    let evs = c.handle(&json!({"op": "events", "since": 0, "limit": 1000}))["events"].as_array().unwrap().clone();
+    let needs = evs.iter().rev().find(|e| e["kind"] == "task.needs_plan").unwrap();
+    assert!(needs["data"]["notes"].as_array().unwrap().is_empty(), "{needs}");
+    // Once looked back over, a note isn't offered for review again; only work notes can be marked.
+    let nid = note["id"].as_str().unwrap();
+    assert_eq!(c.handle(&json!({"op": "work_notes_reviewed", "ids": [nid, id]}))["marked"], 1);
+    assert!(c.handle(&json!({"op": "work_notes", "unreviewed": true}))["notes"].as_array().unwrap().is_empty());
+    // Subtasks don't each write one: only the whole piece of work does, with the human's answers in it.
+    let r = c.handle(&json!({"op": "task_create", "source": "human", "spec": {"title": "Pick a lane", "category": "freight", "subtasks": [
+        {"key": "pick", "title": "Which lane?", "kind": "decision", "ask": {"opts": ["Dallas", "Atlanta"]}}]}}));
+    let pick = waiting_task(&c, "Which lane?");
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": pick["plan_id"], "text": "Atlanta"}));
+    let tree = c.handle(&json!({"op": "task", "task": r["task"]}))["tree"].clone();
+    assert_eq!(tree["status"], "done", "{tree:#}");
+    let all = c.handle(&json!({"op": "work_notes"}))["notes"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1]["human_answers"][0]["answer"], "Atlanta", "{:?}", all[1]);
+}
