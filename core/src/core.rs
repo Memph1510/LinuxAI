@@ -493,6 +493,10 @@ impl Core {
                     // Acknowledged only once it's on record: an organ (mail) keeps its work until then.
                     let before = self.mem.write_failures().0;
                     self.emit(kind, req.get("data").cloned().unwrap_or(json!({})));
+                    if kind == "screen.input.stopped" {
+                        // The human stopped the AI's hands: write down what was in flight, for "carry on" later.
+                        self.note_stop(req["data"]["why"].as_str().unwrap_or("you stopped the AI's hands"), None);
+                    }
                     if self.mem.write_failures().0 > before {
                         json!({"ok": false, "error": format!("not recorded: {}", self.mem.write_failures().1)})
                     } else {
@@ -523,6 +527,7 @@ impl Core {
                 self.sense(true);
                 json!({"ok": true, "state": *self.state.lk()})
             }
+            "handoff" | "handoff_take" => self.handoff_op(op, req),
             op if op.starts_with("task") => self.task_op(op, req),
             op if op.starts_with("playbook") => self.playbook_op(op, req),
             op if op.starts_with("prompt") => self.prompt_op(op, req),
