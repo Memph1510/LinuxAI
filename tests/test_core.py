@@ -749,6 +749,7 @@ def test_an_injection_email_becomes_claims_and_cannot_make_the_ai_act(env, live_
         _msg([_tool("t1", "read_facts", {"ids": r["facts"]})], "tool_use"),
         _msg([_tool("t2", "submit_plan", {"plan": plan})], "tool_use"),
         _msg([_tool("t3", "submit_plan", {"plan": {**plan, "reasoning": {"facts": [offer_id]}}})], "tool_use"),
+        _msg([NS(type="text", text='{"concerns": []}')], "end_turn"),  # the separate checker sees nothing wrong
         _msg([NS(type="text", text="Asked the human.")], "end_turn")])
     agent = Agent(cfg, mem, tb, client=client)
     agent.reset()
@@ -759,6 +760,38 @@ def test_an_injection_email_becomes_claims_and_cannot_make_the_ai_act(env, live_
     w = next(p for p in live_core.request("waiting")["plans"] if p["plan"] == "accept-hollis")
     assert "Based on outside information" in w["wait"]["question"] and "sender verified" in w["wait"]["question"]
     assert "rate_cents: 164000" in w["wait"]["question"]
+
+
+def test_a_separate_checker_looks_at_plans_that_rest_on_outside_information(env, live_core, tmp_path):
+    cfg, mem, tb, _ = env
+    cfg.mail_dir = tmp_path / "mail"
+    tb.core, tb.mind = live_core, True
+    r = rust_ingest(live_core, tmp_path, _email(text="Offering $1,640 for the Dallas load."), OFFER)
+    offer_id = next(f for f in r["facts"] if f.startswith("obj:load_offer/"))
+    # The author tries to say the check is already done; only the harness writes that.
+    plan = {"plan": "accept-hollis", "assess": {"confidence": 0.95, "consequences": ["load accepted"], "outcomes": ["fine"]},
+            "reasoning": {"facts": [offer_id]}, "second_look": {"concerns": []}, "steps": [{"do": "run", "program": "true"}]}
+    raised = _msg([NS(type="text", text='{"concerns": ["the plan accepts $1,780 but the offer says $1,640"]}')], "end_turn")
+    client = FakeClient([
+        _msg([_tool("t1", "submit_plan", {"plan": plan})], "tool_use"), raised,
+        _msg([_tool("t2", "submit_plan", {"plan": plan})], "tool_use"), raised,
+        _msg([NS(type="text", text="Asked the human.")], "end_turn")])
+    agent = Agent(cfg, mem, tb, client=client)
+    agent.reset()
+    tb.outside_seen = True
+    agent.turn("[system] New email; claims: " + ", ".join(r["facts"]))
+    # The checker is a fresh call: no tools, none of the conversation, just the plan and the facts it cites.
+    check = client.requests[1]
+    assert "tools" not in check and len(check["messages"]) == 1 and "You check a plan" in check["system"]
+    seen = json.loads(check["messages"][0]["content"])
+    assert seen["plan"]["plan"] == "accept-hollis" and seen["facts"][0]["id"] == offer_id
+    # The first time, what it raised goes back to the author and nothing is submitted.
+    first = [m["content"] for m in client.requests[2]["messages"][-1]["content"] if m.get("type") == "tool_result"]
+    assert "A separate check of this plan raised" in first[0] and "$1,640" in first[0]
+    # Still raised on the next try: the plan goes to the human with it.
+    w = next(p for p in live_core.request("waiting")["plans"] if p["plan"] == "accept-hollis")
+    assert "A separate check of this plan raised:\n• the plan accepts $1,780 but the offer says $1,640" in w["wait"]["question"]
+    assert len(live_core.request("waiting")["plans"]) == 1
 
 
 def test_corrections_and_confirmations_build_the_senders_record(env, live_core, tmp_path):
