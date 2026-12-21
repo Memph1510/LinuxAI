@@ -68,15 +68,31 @@ linuxai-core training curate --export ~/linuxai-training/2026-12-01 --out ~/linu
    the latest counts.
 4. **Curating** promotes a row only if: its model is known (a local model, or Claude's with
    `--include-claude-labels`); its contradiction status is known; a human review exists for this exact version of the
-   row; every critical field was reviewed and the review is complete; every correction is verified (the quote is in
-   the email and states the value: the amount's digits, the number, the place's words); and, if a fact was
-   contradicted, a verified correction resolved it (confirming everything, i.e. clearing the flag, isn't enough).
+   row; every critical field was reviewed and the review is complete; every correction stands on field-specific evidence
+   (below); and, if a fact was contradicted, a correction the email itself states resolved it (confirming everything,
+   i.e. clearing the flag, isn't enough, and neither is an attestation).
    Everything else goes to `held_out.jsonl` with the reasons. The export folder is hashed before and after and must
    be unchanged; the output and the manifest can't be inside it.
 5. **The split** is by whole thread or load, never by single message: rows sharing a message id or thread header,
    a load or payment reference, duplicate text, quoted text (a reply or a forward quoting another), or an
    attachment are one group. Groups are frozen in the manifest: a group keeps its split for good, a new reply joins
    its thread's split, and a row tying a train group to a test group is held out rather than leaked.
+
+**Evidence for a correction** (tightened 2026-12-21 after an independent check of the pull request). The quote must be
+in the email, not cut inside a word or number, and state that field's own value: the whole amount as money (`$3,100`
+doesn't show 100, and a weight, a reference like AX-2050 or a per-mile rate doesn't show an all-in rate); a weight or
+mileage as itself; that date, that time, and a time zone only if one is stated; every word of a place or reference.
+Those are marked `stated`. What a quote can't state by itself (a relative date such as "tomorrow", who owes whom, a
+contradiction, a reworded title) can stand on the reviewer's explicit word: `attested: true` with a `note` saying why,
+marked `attested` in the row's `evidence`. Numbers, places and references are never attested.
+
+**Emails that aren't promoted still tie a thread together.** Groups are formed over every email the core knows, held
+or never exported, by its headers, attachments and text (never by an unreviewed reading's guesses). Otherwise a held
+reply could hide the link between two promoted emails and let them land in different splits.
+
+**What the record proves.** A review is refused from the AI's own background account. In an interactive session the AI
+runs as the human (HANDOFF, known limits), so there the record says "sent from the human's account", not "typed by the
+human": submit reviews yourself, and don't have the AI fill them in.
 
 Output (folder 0700, files 0600): `train.jsonl` and `test.jsonl` (the reviewed reading, the model's original reading,
 and the review trail), `held_out.jsonl`, `curation_manifest.json` (counts, held-out reasons, the export's file hashes).

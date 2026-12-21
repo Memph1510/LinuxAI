@@ -44,7 +44,12 @@ pub fn gather(mem: &Memory) -> Value {
     }).collect();
     let cases = mem.objects_query("case", "", vec![], false, None, |_| true);
     let reviews = mem.objects_query("training_review", "", vec![], false, None, |_| true);
-    json!({"ok": true, "messages": messages, "answers": answers, "cases": cases, "reviews": reviews})
+    // Every email's thread headers and attachments, readable or not: what ties a thread together for the split.
+    let links: Vec<Value> = mem.objects_query("message", "", vec![], false, None, |_| true).into_iter().map(|m| {
+        let atts: Vec<Value> = m["attachments"].as_array().cloned().unwrap_or_default().iter().filter_map(|a| a["sha256"].as_str().map(|s| json!(s))).collect();
+        json!({"id": m["id"], "source": {"message_id": m["source"]["message_id"], "thread": m["source"]["thread"], "attachments": atts}})
+    }).collect();
+    json!({"ok": true, "messages": messages, "answers": answers, "cases": cases, "reviews": reviews, "links": links})
 }
 
 pub struct Opts {

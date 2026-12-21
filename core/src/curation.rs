@@ -108,48 +108,164 @@ fn norm(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn digits(s: &str) -> String {
-    s.chars().filter(char::is_ascii_digit).collect()
+/// Is the quote in the email, verbatim (spacing and case aside), and not cut inside a word or a number ("$2,05" of
+/// "$2,050")?
+fn quoted_in(haystack: &str, quote: &str) -> bool {
+    let (h, q) = (norm(haystack), norm(quote));
+    let (first, last) = (q.chars().next(), q.chars().last());
+    let word = |c: Option<char>| c.map(char::is_alphanumeric).unwrap_or(false);
+    let digit = |c: Option<char>| c.map(|c| c.is_ascii_digit()).unwrap_or(false);
+    h.match_indices(&q).any(|(i, _)| {
+        let mut before = h[..i].chars().rev();
+        let mut after = h[i + q.len()..].chars();
+        let (b1, b2, a1, a2) = (before.next(), before.next(), after.next(), after.next());
+        let cut = |edge: Option<char>, near: Option<char>, far: Option<char>| {
+            (word(edge) && word(near)) || (digit(edge) && matches!(near, Some('.' | ',')) && digit(far))
+        };
+        !cut(first, b1, b2) && !cut(last, a1, a2)
+    })
 }
 
-/// Does a correction stand on the email itself? The quote must be in the email, verbatim (spacing and case aside), and
-/// carry the corrected value: the amount's digits, the number, or the words of a place or reference. Dates, times,
-/// directions and contradictions are judged by the human, but still need their quote.
+/// A number written in a quote, whole: its value in hundredths, and how it's written.
+struct Written {
+    hundredths: i64,
+    money: bool,
+    per_mile: bool,
+    unit: String,
+}
+
+/// Every whole number in a (normalized) quote, leaving out digits that are part of a reference, date, time or phone
+/// number ("AX-2050", "12/18", "08:00", "555-0142").
+fn numbers(q: &str) -> Vec<Written> {
+    let c: Vec<char> = q.chars().collect();
+    let digit = |i: usize| c.get(i).map(|x| x.is_ascii_digit()).unwrap_or(false);
+    let (mut out, mut i) = (vec![], 0);
+    while i < c.len() {
+        if !digit(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while digit(i) || (matches!(c.get(i), Some(',' | '.')) && digit(i + 1)) {
+            i += 1;
+        }
+        let before = start.checked_sub(1).map(|k| c[k]);
+        let joined_before = before.map(|b| b.is_alphanumeric() || matches!(b, '-' | '/' | ':' | '#' | '_')).unwrap_or(false);
+        let joined_after = matches!(c.get(i), Some('-' | '/' | ':')) && digit(i + 1);
+        let rest: String = c[i..].iter().collect();
+        let unit: String = rest.trim_start().chars().take_while(|x| x.is_alphabetic()).collect();
+        let stuck = c.get(i).map(|x| x.is_alphabetic()).unwrap_or(false) && !["lb", "lbs", "mi", "miles", "usd"].contains(&unit.as_str());
+        let raw: String = c[start..i].iter().filter(|x| **x != ',').collect();
+        let (whole, frac) = raw.split_once('.').unwrap_or((&raw, ""));
+        if joined_before || joined_after || stuck || frac.len() > 2 || frac.contains('.') {
+            continue;
+        }
+        if let Ok(w) = whole.parse::<i64>() {
+            let f: i64 = format!("{frac:0<2}").parse().unwrap_or(0);
+            let r = rest.trim_start();
+            let ahead: String = c[..start].iter().collect::<String>().trim_end().to_string();
+            out.push(Written {
+                hundredths: w.saturating_mul(100).saturating_add(f),
+                money: ahead.ends_with('$') || ahead.ends_with("usd") || ["usd", "dollars"].contains(&unit.as_str()),
+                per_mile: ["/mi", "/ mi", "per mi", "a mile", "rpm"].iter().any(|p| r.starts_with(p)),
+                unit,
+            });
+        }
+    }
+    out
+}
+
+/// Does the quote give this ISO date, its time if it has one, and its zone if it has one?
+fn states_when(value: &str, q: &str) -> Result<(), String> {
+    let iso = regex::Regex::new(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$").expect("pattern");
+    let lower = norm(q);
+    let Some(m) = iso.captures(value.trim()) else {
+        return if quoted_in(q, value) { Ok(()) } else { Err(format!("the quote doesn't state {value:?}")) };
+    };
+    let n = |i: usize| m.get(i).and_then(|x| x.as_str().parse::<u32>().ok());
+    let (year, month, day) = (n(1).unwrap_or(0), n(2).unwrap_or(0), n(3).unwrap_or(0));
+    let full = |y: u32| if y < 100 { 2000 + y } else { y };
+    let get = |c: &regex::Captures, i: usize| c.get(i).and_then(|x| x.as_str().parse::<u32>().ok());
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let name = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?";
+    let re = |p: String| regex::Regex::new(&p).expect("pattern");
+    let same = |mo: Option<u32>, d: Option<u32>, y: Option<u32>| mo == Some(month) && d == Some(day) && y.map(|y| full(y) == year).unwrap_or(true);
+    let of = |s: Option<regex::Match>| s.and_then(|s| MONTHS.iter().position(|x| *x == s.as_str())).map(|i| i as u32 + 1);
+    let dated = re(r"\b(\d{4})-(\d{1,2})-(\d{1,2})".into()).captures_iter(&lower).any(|c| same(get(&c, 2), get(&c, 3), get(&c, 1)))
+        || re(r"(?:^|[^\d/-])(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}|\d{2}))?(?:[^\d/-]|$)".into()).captures_iter(&lower).any(|c| same(get(&c, 1), get(&c, 2), get(&c, 3)))
+        || re(format!(r"\b{name}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?")).captures_iter(&lower).any(|c| same(of(c.get(1)), get(&c, 2), get(&c, 3)))
+        || re(format!(r"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{name}(?:,?\s+(\d{{4}})\b)?")).captures_iter(&lower).any(|c| same(of(c.get(2)), get(&c, 1), get(&c, 3)));
+    if !dated {
+        return Err(format!("the quote doesn't state the date {value:?}"));
+    }
+    if let (Some(h), Some(min)) = (n(4), n(5)) {
+        let clock = re(r"\b(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(a\.?m|p\.?m)?\b".into());
+        let timed = clock.captures_iter(&lower).any(|c| {
+            let (Some(ch), cm, half) = (get(&c, 1), get(&c, 2), c.get(3).map(|x| x.as_str().starts_with('p'))) else { return false };
+            if c.get(2).is_none() && half.is_none() {
+                return false; // a bare number isn't a time
+            }
+            let ch = match half { Some(true) if ch < 12 => ch + 12, Some(false) if ch == 12 => 0, _ => ch };
+            ch == h && cm.unwrap_or(0) == min
+        }) || (h, min) == (12, 0) && re(r"\bnoon\b".into()).is_match(&lower)
+            || lower.contains(&format!("t{h:02}:{min:02}"));
+        if !timed {
+            return Err(format!("the quote doesn't state the time in {value:?}"));
+        }
+        if m.get(6).is_some() && !crate::mail::states_time_zone(q) {
+            return Err(format!("the quote states no time zone for {value:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Does a correction stand on the email itself? The quote must really be in the email and state that field's own value:
+/// the whole amount (not part of a number, a weight or a reference), the number, that date and time, or every word of a
+/// place, name or reference.
 fn verified(path: &str, value: &Value, quote: &Value, haystack: &str) -> Result<(), String> {
     let q = quote.as_str().map(str::trim).filter(|q| q.len() >= 3).ok_or("no quote from the email")?;
-    if !norm(haystack).contains(&norm(q)) {
+    if !quoted_in(haystack, q) {
         return Err(format!("the quote {q:?} isn't in the email"));
     }
     let leaf = path.rsplit('.').next().unwrap_or(path);
-    let qd = digits(q);
     match value {
         Value::Number(n) => {
             let n = n.as_i64().ok_or("not a whole number")?;
-            let ok = if leaf.ends_with("_cents") {
-                qd.contains(&n.to_string()) || (n % 100 == 0 && qd.contains(&(n / 100).to_string()))
-            } else {
-                qd.contains(&n.to_string())
-            };
+            let weight = |w: &Written| ["lb", "lbs", "pounds", "k"].contains(&w.unit.as_str());
+            let miles = |w: &Written| ["mi", "mile", "miles"].contains(&w.unit.as_str());
+            let ok = numbers(&norm(q)).iter().any(|w| match leaf {
+                "rate_per_mile_cents" => w.hundredths == n && (w.money || w.per_mile),
+                l if l.ends_with("_cents") => w.hundredths == n && !weight(w) && !miles(w) && (l != "rate_cents" || !w.per_mile),
+                "weight_lb" => w.hundredths == n * 100 && !w.money && !miles(w),
+                _ => w.hundredths == n * 100 && !w.money && !weight(w),
+            });
             if !ok {
                 return Err(format!("the quote doesn't state {n}"));
             }
         }
-        Value::String(s) if ["pickup", "delivery", "start", "end", "direction", "title"].contains(&leaf) => {
-            if s.trim().is_empty() {
-                return Err("empty value".into());
-            }
-        }
-        Value::String(s) => {
-            let nq = norm(q);
-            let words: Vec<String> = norm(s).split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 2).map(String::from).collect();
-            if words.is_empty() || !words.iter().all(|w| nq.contains(w.as_str())) {
+        Value::String(s) if ["pickup", "delivery", "start", "end"].contains(&leaf) => states_when(s, q)?,
+        Value::String(s) if leaf != "direction" => {
+            let words = |t: &str| -> Vec<String> { norm(t).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
+            let (want, have) = (words(s), words(q));
+            if want.is_empty() || !want.iter().all(|w| have.contains(w)) {
                 return Err(format!("the quote doesn't state {s:?}"));
             }
         }
-        Value::Array(_) => {}
+        Value::String(_) | Value::Array(_) => return Err("a quote can't state this by itself".into()),
         _ => return Err("a correction needs a value".into()),
     }
     Ok(())
+}
+
+/// What a quote can't state by itself (a relative date, who owes whom, a contradiction, a title in other words) may
+/// stand on the human's explicit word: `attested: true` and a note saying why, with a quote that's really in the email.
+/// Never a number, a place or a reference: those the email states or it doesn't.
+fn attested(path: &str, f: &Value, haystack: &str) -> bool {
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    ["pickup", "delivery", "start", "end", "title", "direction", "self_contradictions"].contains(&leaf)
+        && f["attested"] == true && f["note"].as_str().map(|n| !n.trim().is_empty()).unwrap_or(false)
+        && f["quote"].as_str().map(str::trim).map(|q| q.len() >= 3 && quoted_in(haystack, q)).unwrap_or(false)
+        && match &f["value"] { Value::String(s) => !s.trim().is_empty(), Value::Array(_) => true, _ => false }
 }
 
 // ---- the review record, in the core -------------------------------------------------------------------------------
@@ -214,7 +330,9 @@ pub fn review_template(export: &Path) -> Result<Vec<Value>, String> {
         json!({"message": row["message"], "row_sha256": row_sha(&row), "labelled_by": row["labelled_by"],
                "facts_contradicted": row["facts_contradicted"], "in_needs_review": contradicted,
                "subject": row["input"]["subject"], "complete": false, "fields": fields,
-               "how": "For each field set status: confirmed | corrected (value + a verbatim quote from the email) | unknown \
+               "how": "For each field set status: confirmed | corrected (value + a verbatim quote from the email stating \
+                       that value; a date, direction, title or contradiction the quote can't state by itself also takes \
+                       attested: true and a note saying why) | unknown \
                        (the email doesn't say) | not_applicable (a whole item like loads[1] that shouldn't exist). Add paths \
                        for anything the reading missed (e.g. loads[1].rate_cents). Set complete: true only when nothing \
                        critical is missing."})
@@ -277,7 +395,7 @@ pub fn decide(row: &Value, contradicted_file: bool, review: Option<&Value>, incl
     let model = &row["output"];
     let mut target = model.clone();
     let fields = r["fields"].as_object().cloned().unwrap_or_default();
-    let (mut corrected_facts, mut removals) = (0, vec![]);
+    let (mut corrected_facts, mut removals, mut evidence) = (0, vec![], Map::new());
     for (path, f) in &fields {
         let status = f["status"].as_str().unwrap_or("pending");
         let had = get(model, path).cloned().unwrap_or(Value::Null);
@@ -309,10 +427,21 @@ pub fn decide(row: &Value, contradicted_file: bool, review: Option<&Value>, incl
                 } else {
                     match verified(path, v, &f["quote"], &haystack) {
                         Ok(()) => match set(&mut target, path, v.clone()) {
-                            Ok(()) => corrected_facts += 1,
+                            Ok(()) => {
+                                corrected_facts += 1;
+                                evidence.insert(path.clone(), json!("stated"));
+                            }
                             Err(e) => why.push(e),
                         },
-                        Err(e) => why.push(format!("{path}: correction not verified ({e})")),
+                        // On the human's word: used and labelled as such, but it doesn't settle a contradicted fact.
+                        Err(_) if attested(path, f, &haystack) => match set(&mut target, path, v.clone()) {
+                            Ok(()) => {
+                                evidence.insert(path.clone(), json!("attested"));
+                            }
+                            Err(e) => why.push(e),
+                        },
+                        Err(e) => why.push(format!("{path}: correction not verified ({e}); a date, direction, title or \
+                                                    contradiction can be attested instead: attested true, with a note")),
                     }
                 }
             }
@@ -368,7 +497,7 @@ pub fn decide(row: &Value, contradicted_file: bool, review: Option<&Value>, incl
         return Err(why);
     }
     Ok(json!({"message": row["message"], "row_sha256": row_sha(row), "input": row["input"], "output": target,
-              "labelled_by": format!("human-reviewed:{by}"), "model_output": model,
+              "labelled_by": format!("human-reviewed:{by}"), "model_output": model, "evidence": evidence,
               "review": {"id": r["id"], "reviewer": r["reviewer"], "at": r["at"], "fields": fields}}))
 }
 
@@ -392,6 +521,8 @@ pub struct Item {
     pub keys: BTreeSet<String>,
     body: String,
     quoted: String,
+    /// Not a row being placed, only an email that ties others together (held out, or never exported).
+    link_only: bool,
 }
 
 fn quote_split(text: &str) -> (String, String) {
@@ -454,7 +585,14 @@ pub fn item(row: &Value, source: &Value) -> Item {
         keys.insert(format!("body:{}", &sha256_hex(body.as_bytes())[..32]));
     }
     let _ = text;
-    Item { message, row_sha256: row_sha(row), keys, body, quoted }
+    Item { message, row_sha256: row_sha(row), keys, body, quoted, link_only: false }
+}
+
+/// An email that isn't promoted still ties its thread together (independent check of PR 36: with a held reply left out,
+/// the emails on either side of it could land in different splits). Only what the email itself carries links it: headers,
+/// attachments, and its text; never the unreviewed reading's own guesses, such as a load reference.
+fn link(message: &str, input: &Value, source: &Value) -> Item {
+    Item { link_only: true, ..item(&json!({"message": message, "input": input, "output": {}}), source) }
 }
 
 /// Union-find groups over shared keys and quoted or duplicated text.
@@ -510,6 +648,9 @@ pub fn load_manifest(p: &Path) -> Result<Value, String> {
 pub fn assign(items: &[Item], manifest: &mut Value, test_fraction: f64, all_test: bool) -> Vec<Result<String, String>> {
     let mut result: Vec<Result<String, String>> = vec![Err("unassigned".into()); items.len()];
     for g in groups(items) {
+        if g.iter().all(|&i| items[i].link_only) {
+            continue; // nothing to place: a group is frozen when its first row is promoted
+        }
         let keys: BTreeSet<&String> = g.iter().flat_map(|&i| items[i].keys.iter()).collect();
         let frozen = manifest["groups"].as_array().cloned().unwrap_or_default();
         let hits: Vec<usize> = frozen.iter().enumerate().filter(|(_, fg)| {
@@ -523,7 +664,7 @@ pub fn assign(items: &[Item], manifest: &mut Value, test_fraction: f64, all_test
             }
             continue;
         }
-        let members: Vec<Value> = g.iter().map(|&i| json!({"message": items[i].message, "row_sha256": items[i].row_sha256})).collect();
+        let members: Vec<Value> = g.iter().filter(|&&i| !items[i].link_only).map(|&i| json!({"message": items[i].message, "row_sha256": items[i].row_sha256})).collect();
         let split = match hits.first() {
             Some(&n) => {
                 let fg = &mut manifest["groups"][n];
@@ -615,7 +756,8 @@ pub fn curate(data: &Value, o: &CurateOpts) -> Result<Value, String> {
             reviews.insert(m, r);
         }
     }
-    let sources: BTreeMap<String, Value> = data["messages"].as_array().cloned().unwrap_or_default().into_iter()
+    let sources: BTreeMap<String, Value> = data["links"].as_array().cloned().unwrap_or_default().into_iter()
+        .chain(data["messages"].as_array().cloned().unwrap_or_default())
         .filter_map(|m| m["id"].as_str().map(|id| (id.to_string(), m["source"].clone()))).collect();
 
     let (mut promoted, mut held): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
@@ -629,7 +771,21 @@ pub fn curate(data: &Value, o: &CurateOpts) -> Result<Value, String> {
     }
     // Split by whole thread or load, against the frozen manifest.
     let mut manifest = load_manifest(&o.manifest)?;
-    let items: Vec<Item> = promoted.iter().map(|r| item(r, sources.get(r["message"].as_str().unwrap_or("")).unwrap_or(&Value::Null))).collect();
+    let source_of = |m: &str| sources.get(m).unwrap_or(&Value::Null);
+    let mut items: Vec<Item> = promoted.iter().map(|r| item(r, source_of(r["message"].as_str().unwrap_or("")))).collect();
+    // Grouped with every other email the core knows, held or never exported: first the ones in the export (with text).
+    let mut seen: BTreeSet<String> = items.iter().map(|i| i.message.clone()).collect();
+    for (row, _) in &rows {
+        let m = row["message"].as_str().unwrap_or("");
+        if seen.insert(m.to_string()) {
+            items.push(link(m, &row["input"], source_of(m)));
+        }
+    }
+    for (m, src) in &sources {
+        if seen.insert(m.clone()) {
+            items.push(link(m, &Value::Null, src));
+        }
+    }
     let splits = assign(&items, &mut manifest, o.test_fraction, false);
     let (mut train, mut test) = (String::new(), String::new());
     for (r, s) in promoted.iter().zip(&splits) {
@@ -732,7 +888,7 @@ mod tests {
         f.retain(|k, _| !k.starts_with("loads[1]."));
         f.insert("loads[1]".into(), json!({"status": "not_applicable"}));
         f.insert("money[0].amount_cents".into(), json!({"status": "corrected", "value": 205000, "quote": "We can do $2,050"}));
-        f.insert("money[0].direction".into(), json!({"status": "corrected", "value": "offered_to_us", "quote": "We can do $2,050"}));
+        f.insert("money[0].direction".into(), json!({"status": "corrected", "value": "offered_to_us", "quote": "We can do $2,050", "attested": true, "note": "their offer to us"}));
         let why = decide(&r2, false, Some(&rv2), false).unwrap_err();
         assert_eq!(why, vec!["money[0].reference: not reviewed".to_string()], "the added item's every field is reviewed too");
         rv2["fields"]["money[0].reference"] = json!({"status": "corrected", "value": "AX-3101", "quote": "$2,050 on AX-3101"});
@@ -802,5 +958,98 @@ mod tests {
         let bridge = vec![mk("g", "g@x", "a@x a@x z@x", "Both threads.", &[])];
         assert!(assign(&bridge, &mut manifest, 0.5, false)[0].as_ref().unwrap_err().contains("leak across splits"));
         assert_eq!(manifest["groups"].as_array().unwrap().len(), groups_now.len() + 1, "nothing new frozen for a held row");
+    }
+
+    #[test]
+    fn a_correction_s_quote_must_state_that_field_s_own_value() {
+        // Independent probes of PR 36 (project summary, 2026-12-08): a real but irrelevant quote passed for a date, and
+        // part of a number passed for an amount.
+        let mail = "Load AX-2050, 12,050 lb, 612 miles. Pick up 12/18 at 08:00, deliver Mon Dec 21 by 2 PM. Rate $3,100 all in, \
+                    $2.35/mile. Detention $75/hour. Call 555-0142.";
+        let ok = |p: &str, v: Value, q: &str| verified(p, &v, &json!(q), mail).is_ok();
+        // Amounts: the whole number, as money.
+        assert!(ok("loads[0].rate_cents", json!(310000), "Rate $3,100 all in"));
+        assert!(!ok("loads[0].rate_cents", json!(10000), "Rate $3,100 all in"), "100 is part of 3,100");
+        assert!(!ok("loads[0].rate_cents", json!(31000), "Rate $3,10"), "a quote cut inside the number");
+        assert!(!ok("loads[0].rate_cents", json!(205000), "Load AX-2050"), "part of a reference");
+        assert!(!ok("loads[0].rate_cents", json!(1205000), "12,050 lb"), "a weight");
+        assert!(!ok("loads[0].rate_cents", json!(235), "$2.35/mile"), "a per-mile rate isn't the all-in rate");
+        assert!(ok("loads[0].rate_per_mile_cents", json!(235), "$2.35/mile") && ok("money[0].amount_cents", json!(7500), "Detention $75/hour"));
+        assert!(ok("loads[0].weight_lb", json!(12050), "12,050 lb") && !ok("loads[0].weight_lb", json!(2050), "12,050 lb"));
+        assert!(ok("loads[0].miles", json!(612), "612 miles") && !ok("loads[0].miles", json!(3100), "Rate $3,100"));
+        // Dates and times: that date, that time, and a zone only if it's stated.
+        assert!(ok("loads[0].pickup", json!("2026-12-18T08:00"), "Pick up 12/18 at 08:00"));
+        assert!(ok("loads[0].delivery", json!("2026-12-21T14:00:00"), "deliver Mon Dec 21 by 2 PM"));
+        assert!(!ok("loads[0].pickup", json!("2026-12-18T08:00"), "Rate $3,100 all in"), "a real quote about something else");
+        assert!(!ok("loads[0].pickup", json!("2026-12-19T08:00"), "Pick up 12/18 at 08:00"));
+        assert!(!ok("loads[0].pickup", json!("2026-12-18T09:00"), "Pick up 12/18 at 08:00"));
+        assert!(!ok("loads[0].pickup", json!("2026-12-18T08:00"), "Pick up 12/18"), "the quote gives no time");
+        assert!(!ok("loads[0].pickup", json!("2026-12-18T08:00:00-06:00"), "Pick up 12/18 at 08:00"), "no zone stated");
+        // References: whole words, short ones too.
+        assert!(ok("loads[0].reference", json!("AX-2050"), "Load AX-2050") && !ok("loads[0].reference", json!("AX-205"), "Load AX-2050"));
+    }
+
+    #[test]
+    fn what_a_quote_can_t_state_needs_the_human_s_own_attestation() {
+        let text = "Pick up tomorrow morning at the yard. Rate $3,100.";
+        let out = json!({"category": "load_offer", "self_contradictions": [], "loads": [{"reference": null, "pickup": "2026-12-14T08:15", "rate_cents": 310000}]});
+        let r = row("m1", text, out, "local:qwen3-4b", 0);
+        let fix = |extra: Value| {
+            let mut rv = review_all(&r, "confirmed");
+            let mut f = json!({"status": "corrected", "value": "2026-12-15", "quote": "Pick up tomorrow morning"});
+            f.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            rv["fields"]["loads[0].pickup"] = f;
+            rv
+        };
+        assert!(decide(&r, false, Some(&fix(json!({}))), false).unwrap_err().iter().any(|w| w.contains("attested")));
+        assert!(decide(&r, false, Some(&fix(json!({"attested": true}))), false).is_err(), "an attestation says why");
+        let yes = fix(json!({"attested": true, "note": "sent Dec 14, so tomorrow is Dec 15"}));
+        let got = decide(&r, false, Some(&yes), false).unwrap();
+        assert_eq!(got["evidence"]["loads[0].pickup"], "attested", "{got}");
+        // The quote still has to be in the email, a number is never attested, and an attestation alone doesn't settle a
+        // fact that was contradicted.
+        let mut bad = yes.clone();
+        bad["fields"]["loads[0].pickup"]["quote"] = json!("Pick up Dec 15");
+        assert!(decide(&r, false, Some(&bad), false).is_err());
+        let mut money = review_all(&r, "confirmed");
+        money["fields"]["loads[0].rate_cents"] = json!({"status": "corrected", "value": 320000, "quote": "Rate $3,100", "attested": true, "note": "x"});
+        assert!(decide(&r, false, Some(&money), false).is_err());
+        let mut c = r.clone();
+        c["facts_contradicted"] = json!(1);
+        assert!(decide(&c, true, Some(&yes), false).unwrap_err().iter().any(|w| w.starts_with("contradiction unresolved")));
+    }
+
+    #[test]
+    fn a_held_email_still_ties_its_thread_together() {
+        // Independent source check of PR 36 (2026-12-08): A and C are promoted, B (which links them) isn't. Grouping only
+        // the promoted rows put A and C in separate groups, free to land in different splits.
+        let dir = std::env::temp_dir().join(format!("lx-curate-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let export = dir.join("export");
+        std::fs::create_dir_all(&export).unwrap();
+        let mk = |m: &str, t: &str| row(m, t, json!({"category": "other", "self_contradictions": []}), "local:qwen3-4b", 0);
+        let (a, b, c) = (mk("A", "First note."), mk("B", "Second note."), mk("C", "Third note."));
+        std::fs::write(export.join("reading_email.jsonl"), format!("{a}\n{b}\n{c}\n")).unwrap();
+        std::fs::write(export.join("needs_review.jsonl"), "").unwrap();
+        let src = |id: &str, thread: &str| json!({"message_id": id, "thread": thread});
+        let data = json!({"reviews": [review_all(&a, "confirmed"), review_all(&c, "confirmed")], "messages": [
+            {"id": "A", "source": src("a@x", "")}, {"id": "B", "source": src("b@x", "a@x")}, {"id": "C", "source": src("c@x", "b@x")}]});
+        let o = CurateOpts { export: export.clone(), out: dir.join("out"), manifest: dir.join("m.json"), test_fraction: 0.5, include_claude: false };
+        let r = curate(&data, &o).unwrap();
+        assert_eq!((r["held_out"].as_i64(), r["train"].as_i64().unwrap() + r["test"].as_i64().unwrap()), (Some(1), 2), "{r}");
+        let m = load_manifest(&o.manifest).unwrap();
+        assert_eq!(m["groups"].as_array().unwrap().len(), 1, "one thread, one group: {m}");
+        assert_eq!(m["groups"][0]["members"].as_array().unwrap().len(), 2, "the held row isn't a member");
+        // Also when the linking email isn't in the export at all, only known to the core.
+        std::fs::write(export.join("reading_email.jsonl"), format!("{a}\n{c}\n")).unwrap();
+        let o = CurateOpts { manifest: dir.join("m2.json"), ..o };
+        curate(&data, &o).unwrap();
+        assert_eq!(load_manifest(&o.manifest).unwrap()["groups"].as_array().unwrap().len(), 1);
+        // If the two ends were frozen apart before the link was known, neither is used.
+        std::fs::write(&o.manifest, json!({"version": 1, "groups": [{"id": "g1", "split": "train", "keys": ["msgid:a@x"], "members": []},
+            {"id": "g2", "split": "test", "keys": ["msgid:c@x"], "members": []}]}).to_string()).unwrap();
+        let r = curate(&data, &o).unwrap();
+        assert_eq!((r["train"].as_i64(), r["test"].as_i64()), (Some(0), Some(0)), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
