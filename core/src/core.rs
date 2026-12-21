@@ -523,6 +523,7 @@ impl Core {
                 self.sense(true);
                 json!({"ok": true, "state": *self.state.lk()})
             }
+            "work_notes" | "work_notes_reviewed" => self.work_note_op(op, req),
             op if op.starts_with("task") => self.task_op(op, req),
             op if op.starts_with("playbook") => self.playbook_op(op, req),
             op if op.starts_with("prompt") => self.prompt_op(op, req),
