@@ -737,11 +737,21 @@ fn check_do(verb: &str, m: &Map<String, Value>, at: &str, mandates: &[(String, S
     }
     let target = m.get(spec.target).map(display).unwrap_or_default();
     let args = Value::Object(m.clone());
-    let text = verbs::explain(spec, &args);
-    let is_covered = spec.effect == Effect::Internal || covered(mandates, verb, &target);
+    let mut text = verbs::explain(spec, &args);
+    let mut is_covered = spec.effect == Effect::Internal || covered(mandates, verb, &target);
+    // A browser step that pays, enters a card or password, signs in or up, or accepts terms is asked about every time,
+    // and "always" doesn't cover it (docs/BROWSER.md, Dec 21). The browser tells the AI which it is.
+    let commit = if verb == "browse" { m.get("commit").and_then(Value::as_str).and_then(crate::commit::Commit::from_name) } else { None };
+    let every_time = commit.map(|c| c.hard()).unwrap_or(false);
+    if let Some(c) = commit {
+        text = format!("{text} (it {})", c.says());
+    }
+    if every_time {
+        is_covered = false;
+    }
     r.explain.push(format!("{pad}{text}"));
     r.effects.push(json!({"at": at, "verb": verb, "target": target, "effect": spec.effect.name(),
-                          "explain": text, "covered": is_covered}));
+                          "explain": text, "covered": is_covered, "every_time": every_time}));
 }
 
 fn short(v: &Value) -> String {
@@ -918,7 +928,7 @@ pub fn answer(exec: &mut Exec, text: &str, by: &str, ctx: &Ctx) {
             if always {
                 // Trust learned from conversation: these kinds of actions no longer need asking.
                 for e in exec.wait["effects"].as_array().cloned().unwrap_or_default() {
-                    if e["effect"] != "internal" && e["covered"] == false {
+                    if e["effect"] != "internal" && e["covered"] == false && e["every_time"] != true {
                         // "Always" covers the value the human saw. A target that's a variable or a pattern ("$broker",
                         // "s*") could become anything later, so this yes counts for this plan only.
                         if !literal_target(&display(&e["target"])) {

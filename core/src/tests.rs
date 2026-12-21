@@ -1854,3 +1854,26 @@ fn the_human_s_answers_are_on_record_and_the_training_data_is_theirs() {
     let refused = c.handle(&json!({"op": "training_data", "_peer_ai": true}));
     assert_eq!(refused["ok"], false, "{refused}");
 }
+
+#[test]
+fn paying_on_a_site_is_asked_every_time_and_sending_can_be_trusted() {
+    // Dec 21 (item 11): the browser stops where the human would be committed. Paying, a card or password, signing in
+    // or up and accepting terms are asked about every time: "always" doesn't cover them, even on a trusted site.
+    let (c, _fake) = core();
+    let assess = json!({"confidence": 0.9, "consequences": ["an order is placed"], "outcomes": [{"if": "it fails", "then": "tell the human"}]});
+    let plan = |commit: &str| json!({"plan": "order", "assess": assess, "steps": [{"do": "browse", "site": "https://shop.example", "op": "click",
+                                                                                 "tab": "T1", "target": "Place order", "commit": commit}]});
+    let r = c.submit(&plan("pays"), "ai");
+    assert_eq!(r["result"]["status"], "waiting:answer", "{r}");
+    assert!(r["result"]["wait"]["question"].as_str().unwrap().contains("would pay"), "{r}");
+    let id = r["result"]["plan_id"].as_str().unwrap().to_string();
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": id, "text": "yes, always"}));
+    assert!(!c.mem.mandates().iter().any(|(v, _)| v == "browse"), "no standing OK for paying");
+    assert_eq!(c.submit(&plan("pays"), "ai")["result"]["status"], "waiting:answer", "asked again");
+    // Sending can be trusted per site, as before.
+    let id = c.submit(&plan("sends"), "ai")["result"]["plan_id"].as_str().unwrap().to_string();
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": id, "text": "yes, always"}));
+    assert_eq!(c.submit(&plan("sends"), "ai")["result"]["status"], "done");
+    // And that trust still doesn't reach paying.
+    assert_eq!(c.submit(&plan("pays"), "ai")["result"]["status"], "waiting:answer");
+}

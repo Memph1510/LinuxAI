@@ -828,9 +828,12 @@ BROWSER_TOOLS = [
           "go {tab, url}; click {tab, ref | target}; type {tab, ref | target, text, enter?}; key {tab, key}; "
           "shot {tab} (screenshot to look at); give {tab, to: human|ai, note} (hand a tab over: to the human when "
           "you need them on that page, with a note saying what you need); close {tab}. Pages come back as text plus "
-          "numbered controls: use the number as ref. You act only in your own tabs. Clicking, typing or a key sends "
-          "something to the page's site, so on a site the human hasn't trusted yet it needs their OK: submit a plan "
-          "with the `browse` verb (they can say always for that site). "
+          "numbered controls: use the number as ref. You act only in your own tabs. Browse, search, fill in and click "
+          "freely; the browser stops you where the human would be committed (paying or ordering, a card or password, "
+          "signing in or up, accepting terms, sending or posting, booking or accepting, deleting, or a form it can't "
+          "read) and tells you which: then submit a plan with the `browse` verb and that commit. After you've seen "
+          "email, messages or other outside information this turn, acting on a site the human hasn't trusted needs a "
+          "`browse` plan too. "
           "Talking with the human about what's on screen: look {tab} tells you what's under their pointer (and the row "
           "or card it's in), what they've selected, with a close-up picture: use it when they say \"this\" or \"here\". "
           "point {tab, quote | ref | target, note?, magnify?} highlights what you're talking about on their screen "
@@ -922,6 +925,7 @@ class Toolbox:
         self.mind = mind          # behind the scenes: no terminal, changes go through plans
         # Set by the harness (not the model) once information from outside (email facts, web pages, messages)
         # has entered the AI's context. Everything the AI then submits is labeled outside.
+        self._reading_pages = False
         self.outside_seen = False
         # The named situation being handled ("service.failed:cups"), if any: a repeat of it is folded by the core into
         # the message already sent about it instead of a new one (set by the mind).
@@ -2329,13 +2333,36 @@ class Toolbox:
                 f"Its positions are in the picture's pixels: add the top-left for screen positions. Outside information, "
                 f"facts only:\n{seen['answer']}")
 
+    # Whether outside information came from somewhere other than the browser's own pages (email, messages, files,
+    # a fetch). Dec 21, item 11 of the restriction sort: reading a page and then clicking on it is just browsing, so
+    # pages alone don't put the browser's per-site gate back; the browser still stops where the human would be
+    # committed. Plans resting on pages are still labelled outside, as before.
+    @property
+    def outside_seen(self) -> bool:
+        return self._outside_seen
+
+    @outside_seen.setter
+    def outside_seen(self, seen: bool) -> None:
+        self._outside_seen = bool(seen)
+        if not seen:
+            self.outside_beyond_pages = False
+        elif not self._reading_pages:
+            self.outside_beyond_pages = True
+
     def t_browser(self, op: str, **kw: Any) -> Any:
+        self._reading_pages = True
+        try:
+            return self._browser(op, **kw)
+        finally:
+            self._reading_pages = False
+
+    def _browser(self, op: str, **kw: Any) -> Any:
         if not self.browser:
             raise _Invalid("the shared browser isn't running")
         args = {k: v for k, v in kw.items() if v is not None and k in
                 ("tab", "url", "ref", "target", "text", "enter", "key", "to", "note", "x", "y", "quote", "magnify", "seconds",
                  "name", "every", "items", "fields", "match", "id_field")}
-        if self.outside_seen:
+        if self.outside_seen and self.outside_beyond_pages:
             args["taint"] = "outside"  # what this turn has seen may be what the page would carry off (review H4)
         r = self.browser.request(op, **args)
         if not r.get("ok"):
