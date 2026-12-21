@@ -1423,6 +1423,7 @@ fn do_verb(exec: &mut Exec, m: &Map<String, Value>, ctx: &Ctx) -> Result<Value, 
         "unschedule" => crate::calendar::cancel(ctx.mem, ctx.bus, args["id"].as_str().unwrap_or("")),
         "reschedule" => crate::calendar::change(ctx.mem, ctx.bus, args["id"].as_str().unwrap_or(""), &args),
         "answer_invite" => crate::calendar::answer_invite(ctx.mem, ctx.bus, args["id"].as_str().unwrap_or(""), args["answer"].as_str().unwrap_or(""), "ai"),
+        "delete_email" => crate::mailsort::sort_stored(ctx.mem, ctx.bus, None, args["message"].as_str().unwrap_or(""), "trash", None, "plan"),
         // Rehearsal records it without sending, like every other action.
         "send_email" if std::env::var("LINUXAI_REHEARSAL").map(|v| v == "1").unwrap_or(false) =>
             Ok(json!({"rehearsal": true, "verb": verb, "args": args})),
