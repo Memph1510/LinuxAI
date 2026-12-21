@@ -987,6 +987,29 @@ fn ordinary_trust_does_not_cover_acting_on_outside_information() {
 }
 
 #[test]
+fn what_a_separate_check_of_the_plan_raised_goes_to_the_human_even_with_standing_permission() {
+    let (c, fake) = core();
+    trust_set(&c);
+    let first = c.submit(&outside_plan(json!([offer(&c, false)])), "ai");
+    c.handle(&json!({"op": "answer", "source": "human", "plan_id": first["result"]["plan_id"], "text": "always"}));
+    assert_eq!(calls(&fake).len(), 1);
+    // Standing permission covers this plan, but the separate checker raised something that wasn't settled.
+    let mut plan = outside_plan(json!([offer(&c, true)]));
+    plan["second_look"] = json!({"concerns": ["the rate in the plan doesn't match the email", "  "]});
+    let r = c.submit(&plan, "ai");
+    assert_eq!(r["result"]["status"], "waiting:answer", "{r}");
+    let q = r["result"]["wait"]["question"].as_str().unwrap();
+    assert!(q.contains("A separate check of this plan raised:\n• the rate in the plan doesn't match the email\nOK?"), "{q}");
+    assert!(r["result"]["wait"]["why"].as_str().unwrap().contains("a separate check of the plan raised"));
+    assert_eq!(calls(&fake).len(), 1, "nothing ran");
+    // With nothing raised it goes ahead as before; a plan that changes nothing never waits on a check.
+    plan["second_look"] = json!({"concerns": []});
+    assert_eq!(c.submit(&plan, "ai")["result"]["status"], "done");
+    let quiet = json!({"plan": "q", "second_look": {"concerns": ["x"]}, "steps": [{"do": "log", "text": "hi"}]});
+    assert!(!engine::check(&quiet, &c.mem, "ai", 0.8).needs_approval);
+}
+
+#[test]
 fn a_task_from_outside_information_labels_its_plans_whatever_the_ai_says() {
     let (c, fake, _) = core_with_playbooks();
     trust_set(&c);
