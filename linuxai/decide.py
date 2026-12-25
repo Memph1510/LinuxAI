@@ -107,7 +107,8 @@ def _answer(shares: dict[str, float], choice: str | None = None) -> dict:
 
 # -- what it has been taught ---------------------------------------------------------------------------------------
 
-_COMMON = set(["the", "and", "for", "with", "was", "that", "this", "from", "are", "has", "have", "not", "but", "its", "what", "does", "did", "you", "your", "person", "happened", "says", "playbook", "work", "ended", "done", "result", "steps", "row", "wanted", "null"])
+_COMMON = set("the and for with was that this from are has have not but its what does did you your person happened says "
+              "playbook work ended done result steps row wanted null".split())
 
 
 def _words(text: str) -> set[str]:
