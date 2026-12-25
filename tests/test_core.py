@@ -1599,6 +1599,142 @@ def test_the_pool_of_lessons(tmp_path):
     assert decide.Lessons(tmp_path / "l.json").cases == [] and (tmp_path / "l.unreadable").exists()
 
 
+def test_questions_are_asked_again_when_a_folder_changes(tmp_path, monkeypatch, capsys):
+    """The owner, 2026-12-25: the same yes/no question again, "it's just now that folders A and B have different
+    information in them", for the answers it had right too."""
+    from linuxai import decide
+    from linuxai.mind import Mind
+    from linuxai.tools import Toolbox
+    turns, asked, sent, books, uses = [], [], [], {}, {"v": "local:m"}
+
+    class FakeAgent:
+        config = NS(effort="high")
+        toolbox = Toolbox(Config(home=tmp_path / "h"), None, mind=True)
+        messages: list = []
+        declined = False
+        refreshed = 0
+
+        def reset(self):
+            pass
+
+        def refresh_tools(self):
+            self.refreshed += 1
+
+        def turn(self, text):
+            turns.append(text)
+
+    class FakeCore:
+        n, shared = 0, ["system"]
+
+        def request(self, op, **kw):
+            sent.append((op, kw))
+            if op == "playbook":
+                parts = kw["category"].split("/")
+                names = ["/".join(parts[:k]) for k in range(1, len(parts) + 1)]
+                return {"chain": [{"category": c, "text": books[c]} for c in names if c in books]}
+            if op == "decision_note":
+                self.n += 1
+                return {"n": self.n}
+            return {"shared": self.shared} if op == "folders" else {"ok": True}
+    core, agent = FakeCore(), FakeAgent()
+
+    def fake(uses, text, questions, timeout=0):
+        """A small model that says yes to any load, unless what it reads says never to that city."""
+        asked.append((text, questions))
+        out = {}
+        for q in questions:
+            city = "Reno" if "Reno" in (q.about or text.split("What the playbook")[0]) else "Tulsa"
+            no = f"never {city}" in text or f"{city}\"}} -> no" in q.ask
+            out[q.name] = {"choice": "no" if no else "yes", "p": 0.9, "all": {}}
+        return decide.Decisions(uses, out, 0.1)
+    monkeypatch.setattr(decide, "decide", fake)
+    make = lambda: Mind(agent, core, strategy="ladder", state=tmp_path / "mind.json", decider=lambda: uses["v"])  # noqa: E731
+    mind = make()
+    ids = iter(range(1, 999))
+    send = lambda what, **d: mind.on_event({"id": next(ids), "kind": what, "data": d})  # noqa: E731
+    row = lambda city: send("web.matched", count=1, note="good loads", items=[{"to": city}])  # noqa: E731
+    again = lambda: {kw["n"]: kw["now"] for op, kw in sent if op == "decision_recheck"}  # noqa: E731
+    say = lambda n, right, why="": send("decision.answered", n=n, kind="row", about=mind.asked.get(n)["q"]["about"],  # noqa: E731
+                                        guess=mind.asked.get(n)["guess"], right=right, why=why, private=False, by="human")
+    row("Reno")
+    row("Tulsa")
+    row("Reno, NV")
+    assert [i["now"] for i in mind.asked.items] == ["yes"] * 3 and mind.asked.items[0]["saw"] == {"watching": ""}
+    # He corrects one: it's asked again at once with what he said, and the AI looks at the folder it came from.
+    turns.clear()
+    say(1, "no", "I don't go to Reno")
+    assert again() == {1: "no"} and len(turns) == 1 and "I don't go to Reno" in turns[0] and "watching" in turns[0]
+    assert next(kw for op, kw in sent if op == "decision_recheck")["leaned_on"] == "no folder says anything about this"
+    say(2, "yes")
+    assert len(turns) == 1, "a right answer needs no change to a folder"
+    # The folder changes: everything it's for is asked again, without the lesson about that very case.
+    books["watching"] = "# watching\n- never Reno  <!-- e12ab · helped 0 · hurt 0 -->"
+    sent.clear()
+    send("playbook.updated", category="watching")
+    assert again() == {1: "no", 2: "yes", 3: "no"} and "-> no" not in asked[-2][1][0].ask
+    assert "still right" in capsys.readouterr().out and not any(op == "tell" for op, _ in sent)
+    # A count going up isn't a change. An edit made by hand is one, noticed the next time the folder is read.
+    books["watching"] = books["watching"].replace("helped 0", "helped 4")
+    sent.clear()
+    row("Reno")
+    assert again() == {}
+    books["watching"] = "# watching\n- never Tulsa"
+    row("Boise")
+    assert again()[1] == "yes" and again()[2] == "no"
+    told = [kw["text"] for op, kw in sent if op == "tell"]
+    assert len(told) == 1 and "2 earlier questions wrong that it had right" in told[0], told
+    # Only so long at a time; the rest waits, through a restart too.
+    mind.AGAIN_SECS = -1
+    send("playbook.updated", category="watching")
+    books["watching"] = "# watching\n- never Reno"
+    waiting = len(mind.asked.queue)
+    mind = make()
+    assert waiting > 3 and len(mind.asked.queue) == waiting
+    mind.tick()
+    assert not mind.asked.queue and mind.asked.get(1)["now"] == "no"
+    # A hosted service reads a folder only once it's shared, and a folder without a share is as good as empty.
+    uses["v"] = "jev"
+    row("Reno")
+    assert "never Reno" not in asked[-1][0]
+    core.shared = ["system", "watching"]
+    row("Reno")
+    assert "never Reno" in asked[-1][0]
+
+    # The AI may ask it too: the same question with and without a folder, or with a fact changed.
+    assert agent.refreshed == 2 and "ask_small" in {t["name"] for t in agent.toolbox.tools()}
+    mind.private_turn = False
+    args = {"question": "Does it fit?", "facts": "To Reno", "folders": ["watching"], "variants": [
+        {"name": "no folder", "folders": []}, {"name": "Tulsa instead", "facts": "To Tulsa"}, {"name": "freight", "folders": ["freight/hollis"]}]}
+    out, bad = agent.toolbox.execute("ask_small", args)
+    assert not bad and "as given: no (90%)" in out and "no folder: yes" in out and "Tulsa instead: yes" in out
+    assert "nothing to read in: freight, freight/hollis" in out
+    mind.private_turn = True
+    n = len(asked)
+    assert "decide this one yourself" in agent.toolbox.execute("ask_small", args)[0] and len(asked) == n
+    # A model that declines to look at a folder isn't asked again, and the correction still counts.
+    agent.declined = True
+    books["watching"] += "  <!-- e9 -->"
+    row("Reno, again")
+    turns.clear()
+    for n in (mind.asked.items[-1]["n"], mind.asked.items[-2]["n"]):
+        say(n, "yes" if mind.asked.get(n)["now"] == "no" else "no", "because")
+    assert len(turns) == 1 and mind.lessons.cases[-1]["why"] == "because"
+    assert "- never Reno  <!-- e9 -->" in turns[0], "the AI gets each point's id, to revise it"
+    uses["v"] = "off"
+    row("Reno")
+    assert "ask_small" not in {t["name"] for t in agent.toolbox.tools()}
+
+
+def test_which_folder_an_answer_came_from():
+    from linuxai.folders import clean, leaned_on, together
+    ask = lambda have: ("no", 0.9) if "a" in have else ("yes", 0.8)  # noqa: E731
+    assert leaned_on(ask, {"a": "x", "b": "y"})[0] == "leaned on: a"
+    assert leaned_on(ask, {"b": "y"})[0] == "same answer without any folder"
+    assert leaned_on(lambda have: ("no" if have else "yes", 0.9), {"a": "x", "b": "y"})[0] == "leaned on the folders together"
+    assert clean("- one  <!-- e1 · helped 2 -->\n- two") == "- one\n- two"
+    assert together("f", {"a": ""}) == "f" and "the rest wasn't read" in together("f", {"a": "x" * 9000})
+
+
 def test_the_mind_spends_thinking_by_level(env):
     """The ladder: handled situations don't wake the AI; routine things wait and go together; effort follows stakes."""
     from linuxai.mind import Mind

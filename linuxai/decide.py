@@ -165,10 +165,10 @@ class Lessons:
         r = self.record.get(q.sort, [])
         return sum(r), len(r)
 
-    def like(self, q: Question, text: str, local: bool) -> list[dict]:
+    def like(self, q: Question, text: str, local: bool, but: str = "") -> list[dict]:
         """The earlier cases of this question most like this one, by the uncommon words they share. A hosted service never
-        gets a private case, nor the human's own words: only the answer they settled."""
-        cases = [c for c in self.cases if c["kind"] == q.sort]
+        gets a private case, nor the human's own words: only the answer they settled. `but`: leave out the lesson about this."""
+        cases = [c for c in self.cases if c["kind"] == q.sort and not (but and c["about"] == but)]
         if not local:
             cases = [c | {"why": ""} if c["by"] == "human" else c for c in cases if not c["private"] and (c["right"] or c["by"] != "human")]
         words = [_words(c["about"] + " " + c["why"]) for c in cases]
@@ -179,7 +179,7 @@ class Lessons:
         best = sorted(range(len(cases)), key=lambda i: -score[i])[:self.SHOW]
         return [cases[i] for i in best if score[i] > 0]
 
-    def teach(self, text: str, questions: list[Question], local: bool) -> list[Question]:
+    def teach(self, text: str, questions: list[Question], local: bool, but: str = "") -> list[Question]:
         """The same questions, each with what was learned from similar cases put in front of it."""
         def line(c: dict) -> str:
             if c["right"]:
@@ -187,7 +187,7 @@ class Lessons:
             return f"\n- {c['about']} -> " + (f"the person said: {c['why']}" if c["by"] == "human" else c["why"])
         out = []
         for q in questions:
-            past = self.like(q, text, local)
+            past = self.like(q, text, local, but)
             head = "Earlier cases and their right answers:" if all(c["right"] for c in past) else "Earlier cases, with the right answer or what is known:"
             out.append(replace(q, ask=f"{head}{''.join(map(line, past))}\n\nNow the text at the top, by those rules. {q.ask}") if past else q)
         return out
@@ -347,9 +347,9 @@ def _yes_no(p: float) -> dict:
 
 # -- what the background work asks -----------------------------------------------------------------------------------
 
-def situation(note: str, playbook: str = "") -> tuple[str, list[Question]]:
-    """Something happened on the machine and a plan stopped to ask what to do."""
-    return f"What happened: {note}\n\nWhat the playbook says:\n{playbook or '(nothing)'}", [
+def situation(note: str, playbook: str | None = "") -> tuple[str, list[Question]]:
+    """Something happened on the machine and a plan stopped to ask what to do. (None: the playbook is added later.)"""
+    return f"What happened: {note}" + ("" if playbook is None else f"\n\nWhat the playbook says:\n{playbook or '(nothing)'}"), [
         Question("next", "What does this call for?", {
             "fix": "a small, routine fix the playbook already describes",
             "tell": "the person should hear about it or decide",

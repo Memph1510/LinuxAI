@@ -223,12 +223,13 @@ class Agent:
         self.messages: list[dict] = []
         self.usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
         self.last_error: str | None = None
+        self.declined = False  # the model declined the last turn
         self.last_error_transient = False
         # The start of every request (tools, then system) stays byte-identical for the whole session, so it is
         # read from the cache: the tool set is fixed here, and the system prompt carries its own 1-hour cache
         # marker (events and replies often come more than 5 minutes apart). The conversation behind it is cached
         # automatically (5 minutes). A tool that becomes unavailable mid-session just answers that it is.
-        self.tools = toolbox.tools() + (toolbox.server_tools() if config.web else [])
+        self.refresh_tools()
         self.system_blocks = [{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
         self.ledger = config.home / "usage.jsonl"
         self.role = "mind" if toolbox.mind else "session"
@@ -473,10 +474,14 @@ class Agent:
         ui.out()
 
     # ---- the loop -----------------------------------------------------------------------------
+    def refresh_tools(self) -> None:
+        """Take the toolbox's tools as they are now (at the start, and in the rare case a setting changes them: the cached start is written again)."""
+        self.tools = self.toolbox.tools() + (self.toolbox.server_tools() if self.config.web else [])
+
     def turn(self, intent: str, spoken: bool = False) -> bool:
         """One turn. False if it didn't complete: why is in `last_error`, and `last_error_transient` says whether
         trying again later may work (review 2026-11-30 #7: background callers couldn't tell)."""
-        self.last_error, self.last_error_transient = None, False
+        self.last_error, self.last_error_transient, self.declined = None, False, False
         self.last_model, tokens_before = None, self.usage["input"] + self.usage["output"]
         start = len(self.messages)
         blocks = [{"type": "text", "text": self._context(intent)}, {"type": "text", "text": intent}]
@@ -537,6 +542,7 @@ class Agent:
             tool_uses = [b for b in response.content if b.type == "tool_use"]
             if response.stop_reason == "refusal":
                 # Never run tools from a declined turn; drop it so the history stays valid.
+                self.declined = True
                 ui.out(ui.red("  The model declined this request."))
                 return
             if response.stop_reason == "max_tokens" and tool_uses:

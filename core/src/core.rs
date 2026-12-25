@@ -535,7 +535,7 @@ impl Core {
             "object_put" | "find" => self.object_op(op, req),
             "models" => crate::models::table(&self.mem),
             "habits" | "habit_forget" => self.habit_op(op, req),
-            "decision_note" | "decisions" | "decision_answer" => {
+            "decision_note" | "decision_recheck" | "decisions" | "decision_answer" | "folders" | "folder_share" => {
                 let (r, answered) = crate::decisions::op(&self.mem, op, req);
                 if let Some(d) = answered {
                     self.emit("decision.answered", d);

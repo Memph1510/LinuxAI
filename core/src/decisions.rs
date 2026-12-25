@@ -20,8 +20,16 @@ fn answers(d: &Value) -> Vec<String> {
     if named.is_empty() { vec!["yes".into(), "no".into()] } else { named }
 }
 
-/// `decision_note` (the mind), `decisions` (anyone) and `decision_answer` (the human). Returns the reply, and the event
-/// to emit when the human answered.
+/// The folders (playbooks) a hosted service may be shown. Only `system`, the machine's own, until the human shares more.
+fn shared(mem: &Memory) -> Vec<String> {
+    match mem.object("obj:setting/shared_folders") {
+        Some(o) => o["folders"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect(),
+        None => vec!["system".into()],
+    }
+}
+
+/// `decision_note` and `decision_recheck` (the mind), `decisions` and `folders` (anyone), `decision_answer` and
+/// `folder_share` (the human). Returns the reply, and the event to emit when the human answered.
 pub fn op(mem: &Memory, op: &str, req: &Value) -> (Value, Option<Value>) {
     let no = |why: String| (json!({"ok": false, "error": why}), None);
     match op {
@@ -45,6 +53,34 @@ pub fn op(mem: &Memory, op: &str, req: &Value) -> (Value, Option<Value>) {
             list.sort_by_key(|d| -d["n"].as_i64().unwrap_or(0));
             list.truncate(req["limit"].as_u64().unwrap_or(20) as usize);
             (json!({"ok": true, "decisions": list}), None)
+        }
+        "decision_recheck" => {
+            // The same question asked again after what it was given changed: what it says now, beside what it said then.
+            let n = req["n"].as_i64().unwrap_or(0);
+            let Some(d) = mem.object(&id(n)) else { return no(format!("there's no decision {n}")) };
+            let now = text(&req["now"], 40);
+            if !answers(&d).contains(&now) {
+                return no("that isn't one of the answers".into());
+            }
+            mem.patch_object(&id(n), &json!({"now": now, "now_p": req["p"].as_f64(), "leaned_on": text(&req["leaned_on"], 200)}));
+            (json!({"ok": true}), None)
+        }
+        "folders" => (json!({"ok": true, "shared": shared(mem)}), None),
+        "folder_share" => {
+            if req["source"] != "human" {
+                return no("only the human says which folders may leave this machine".into());
+            }
+            let folder = text(&req["folder"], 100).trim().to_string();
+            if !crate::tasks::valid_category(&folder) {
+                return no("which folder? It looks like watching, or freight/negotiate".into());
+            }
+            let mut list = shared(mem);
+            list.retain(|f| *f != folder);
+            if req["shared"] == true {
+                list.push(folder);
+            }
+            mem.put_object_with_id("obj:setting/shared_folders", "shared_folders", &json!({"folders": list}));
+            (json!({"ok": true, "shared": list}), None)
         }
         "decision_answer" => {
             if req["source"] != "human" {
@@ -72,8 +108,12 @@ pub fn show(list: &[Value]) -> String {
         return "No guesses yet.".into();
     }
     list.iter().rev().map(|d| {
+        let mut again = d["now"].as_str().map(|a| format!("\n      asked again: {a} ({:.0}% sure)", d["now_p"].as_f64().unwrap_or(0.0) * 100.0)).unwrap_or_default();
+        if let Some(l) = d["leaned_on"].as_str().filter(|l| !l.is_empty()) {
+            again.push_str(&format!("   {l}"));
+        }
         let said = d["right"].as_str().map(|r| format!("   you said: {r}")).unwrap_or_default();
-        format!("{:>4}  {}\n      {}\n      guessed: {} ({:.0}% sure)   answers: {}{said}", d["n"], d["about"].as_str().unwrap_or("").replace('\n', " "),
+        format!("{:>4}  {}\n      {}\n      guessed: {} ({:.0}% sure)   answers: {}{said}{again}", d["n"], d["about"].as_str().unwrap_or("").replace('\n', " "),
                 d["ask"].as_str().unwrap_or(""), d["guess"].as_str().unwrap_or(""), d["p"].as_f64().unwrap_or(0.0) * 100.0, answers(d).join(", "))
-    }).collect::<Vec<_>>().join("\n") + "\n\nWrong, or worth teaching? linuxai-core decisions answer <number> <the right answer> [why, in your words]"
+    }).collect::<Vec<_>>().join("\n") + "\n\nWrong, or worth teaching? linuxai-core decisions answer <number> <the right answer> [why, in your words]\nLet a hosted service read a folder: linuxai-core decisions share <folder> (or unshare)"
 }

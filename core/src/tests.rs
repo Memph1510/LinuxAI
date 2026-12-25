@@ -2177,3 +2177,22 @@ fn an_approval_s_answer_says_how_it_was_read() {
         assert_eq!((&ev[0]["data"]["approved"], &ev[0]["data"]["by"]), (&json!(read), &json!("human")));
     }
 }
+
+#[test]
+fn asking_again_and_sharing_a_folder() {
+    let (c, _fake) = core();
+    let ask = |r: Value| c.handle(&r);
+    assert_eq!(ask(json!({"op": "folders"}))["shared"], json!(["system"]));
+    assert_eq!(ask(json!({"op": "folder_share", "folder": "watching", "shared": true, "source": "ai"}))["ok"], false);
+    assert_eq!(ask(json!({"op": "folder_share", "folder": "../x", "shared": true, "source": "human"}))["ok"], false);
+    for _ in 0..2 {
+        assert_eq!(ask(json!({"op": "folder_share", "folder": "watching", "shared": true, "source": "human"}))["shared"], json!(["system", "watching"]));
+    }
+    assert_eq!(ask(json!({"op": "folder_share", "folder": "system", "shared": false, "source": "human"}))["shared"], json!(["watching"]));
+    assert!(crate::peer::may_write(Some(54321), "shared_folders", &json!({"folders": ["freight"]}), None).is_err());
+    ask(json!({"op": "decision_note", "kind": "row", "ask": "Does it fit?", "about": "a load", "guess": "no", "p": 0.9}));
+    assert_eq!(ask(json!({"op": "decision_recheck", "n": 1, "now": "perhaps"}))["ok"], false);
+    assert_eq!(ask(json!({"op": "decision_recheck", "n": 1, "now": "yes", "p": 0.88, "leaned_on": "leaned on: watching"}))["ok"], true);
+    let shown = crate::decisions::show(ask(json!({"op": "decisions"}))["decisions"].as_array().unwrap());
+    assert!(shown.contains("guessed: no") && shown.contains("asked again: yes (88% sure)   leaned on: watching"), "{shown}");
+}

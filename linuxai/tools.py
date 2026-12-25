@@ -758,6 +758,16 @@ CORE_TOOLS = [
     _tool("find_cases", "Find past cases in a category, optionally filtered by variables ({field: value} or {field: [op, value]}).",
           {"category": {"type": "string"}, "where": {"type": "object"}, "last": {"type": "integer"}}, ["category"]),
 ]
+# Only for the mind, and only while a small model makes quick decisions.
+ASK_SMALL_TOOL = _tool(
+    "ask_small", "Ask the small, fast model one yes/no question (or a pick from options). It knows only the facts and playbooks you "
+    "name, and answers in about a second, so use it to test ideas cheaply: the same question with a playbook left out, with a "
+    "different one, or with one fact changed shows what the answer turns on. Its answers are guesses: you decide.",
+    {"question": {"type": "string"}, "facts": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}},
+     "folders": {"type": "array", "items": {"type": "string"}, "description": "playbook categories it may read, e.g. watching"},
+     "variants": {"type": "array", "description": "at most 8; what isn't given stays as above", "items": {"type": "object", "properties": {
+         "name": {"type": "string"}, "facts": {"type": "string"}, "folders": {"type": "array", "items": {"type": "string"}}},
+         "required": ["name"], "additionalProperties": False}}}, ["question", "facts"])
 CORE_TOOL_NAMES = {t["name"] for t in CORE_TOOLS}
 
 IMAGE_TOOLS = [
@@ -999,6 +1009,7 @@ class Toolbox:
         self._checked_back: set[str] = set()  # plans already sent back once with the checker's concerns
         self._seen_key: str | None = None
         self._want_full = False
+        self.ask_small: Callable[..., str] | None = None  # set by the mind while a small model makes quick decisions
 
     def tools(self) -> list[dict]:
         tools = TOOLS + (CORE_TOOLS + IMAGE_TOOLS + BLENDER_TOOLS + CRAFT_TOOLS if self.core else []) + (BROWSER_TOOLS if self.browser else []) \
@@ -1008,7 +1019,7 @@ class Toolbox:
             # (docs/DEDICATED.md) it writes and edits files the same as in conversation, as its own account.
             hidden = ("artifact",) if self.config.dedicated else ("write_file", "edit_file", "artifact")
             tools = [t for t in tools if t["name"] not in hidden]
-        return tools
+        return [*tools, ASK_SMALL_TOOL] if self.ask_small else tools
 
     # -- dispatch --
     def execute(self, name: str, args: Any) -> tuple[Any, bool]:
@@ -2043,6 +2054,9 @@ class Toolbox:
         if not r.get("ok") and r.get("report"):
             return "Not accepted. Fix these and try again:\n- " + "\n- ".join(r["report"].get("errors", []))
         return json.dumps(r.get("result", r), default=str)
+
+    def t_ask_small(self, question: str, facts: str, options: Any = None, folders: Any = None, variants: Any = None) -> str:
+        return self.ask_small(question, facts, options, folders, variants) if self.ask_small else "Quick decisions are off."
 
     # -- tasks, playbooks, cases --
     def t_create_task(self, task: Any) -> str:

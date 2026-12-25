@@ -429,6 +429,14 @@ fn main() {
         Some("decisions") => (|| {
             // linuxai-core decisions | linuxai-core decisions answer <number> <right> [why]: the small model's guesses, and yours.
             let c = client::Client::new(arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket));
+            if let Some(what @ ("share" | "unshare")) = args.get(2).map(String::as_str) {
+                let r = c.request("folder_share", json!({"source": "human", "folder": args.get(3), "shared": what == "share"}))?;
+                if r["ok"] != true {
+                    return Err(std::io::Error::other(r["error"].as_str().unwrap_or("the core said no").to_string()));
+                }
+                println!("A hosted service may read: {}", r["shared"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect::<Vec<_>>().join(", "));
+                return Ok(());
+            }
             if args.get(2).map(String::as_str) != Some("answer") {
                 let r = c.request("decisions", json!({}))?;
                 println!("{}", decisions::show(r["decisions"].as_array().map(Vec::as_slice).unwrap_or(&[])));
