@@ -758,6 +758,13 @@ CORE_TOOLS = [
     _tool("find_cases", "Find past cases in a category, optionally filtered by variables ({field: value} or {field: [op, value]}).",
           {"category": {"type": "string"}, "where": {"type": "object"}, "last": {"type": "integer"}}, ["category"]),
 ]
+# Only for the mind, and only while a small model's quick guesses are shown to it (LINUXAI_DECIDE=hint).
+GRADE_TOOL = _tool(
+    "grade_guesses", "Grade the small model's quick guesses you were shown: the wrong ones, and right ones whose reason is new to it. It's how it learns.",
+    {"grades": {"type": "array", "items": {"type": "object", "properties": {
+        "guess": {"type": "string", "description": "its label, e.g. 1.risky"}, "right": {"type": "string", "description": "the right answer"},
+        "why": {"type": "string", "description": "the reason, as a short rule that would settle the next similar case"}},
+        "required": ["guess", "right", "why"], "additionalProperties": False}}}, ["grades"])
 CORE_TOOL_NAMES = {t["name"] for t in CORE_TOOLS}
 
 IMAGE_TOOLS = [
@@ -998,6 +1005,7 @@ class Toolbox:
         self.checker: Callable[[dict, list], list] | None = None
         self._checked_back: set[str] = set()  # plans already sent back once with the checker's concerns
         self._seen_key: str | None = None
+        self.grade_guesses: Callable[[list], str] | None = None  # set by the mind when it shows quick guesses
         self._want_full = False
 
     def tools(self) -> list[dict]:
@@ -1008,7 +1016,7 @@ class Toolbox:
             # (docs/DEDICATED.md) it writes and edits files the same as in conversation, as its own account.
             hidden = ("artifact",) if self.config.dedicated else ("write_file", "edit_file", "artifact")
             tools = [t for t in tools if t["name"] not in hidden]
-        return tools
+        return [*tools, GRADE_TOOL] if self.grade_guesses else tools
 
     # -- dispatch --
     def execute(self, name: str, args: Any) -> tuple[Any, bool]:
@@ -2043,6 +2051,9 @@ class Toolbox:
         if not r.get("ok") and r.get("report"):
             return "Not accepted. Fix these and try again:\n- " + "\n- ".join(r["report"].get("errors", []))
         return json.dumps(r.get("result", r), default=str)
+
+    def t_grade_guesses(self, grades: list) -> str:
+        return self.grade_guesses(grades) if self.grade_guesses else "There are no guesses to grade."
 
     # -- tasks, playbooks, cases --
     def t_create_task(self, task: Any) -> str:

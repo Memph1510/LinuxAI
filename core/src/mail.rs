@@ -22,6 +22,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_BODY_CHARS: usize = 30000;
@@ -196,6 +197,65 @@ fn pdf_text(data: &[u8]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+const DOCUMENTS: &[(&str, &str)] = &[
+    ("pdf", "application/pdf"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+];
+/// How long one email's attached documents may take together (a scan takes a few seconds a page), and the largest read.
+const DOCUMENT_TIME: Duration = Duration::from_secs(240);
+const MAX_DOCUMENT_BYTES: usize = 40_000_000;
+const MAX_DOCUMENT_TEXT: u64 = 2_000_000;
+
+/// What kind of document an attachment is, by its name, else by the type the email gives.
+fn document_kind(name: &str, ctype: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.trim().to_lowercase()).unwrap_or_default();
+    DOCUMENTS.iter().find(|(e, _)| *e == ext).or_else(|| DOCUMENTS.iter().find(|(_, t)| ctype.eq_ignore_ascii_case(t))).map(|(e, _)| *e)
+}
+
+/// A document's text from the one document reader (`cortex document`, LINUXAI_DOCUMENT_CMD), the same one `read_file`
+/// uses. The file is a stranger's, so the reader gets none of this service's settings, passwords or keys, and is stopped
+/// with everything it started when the time is up.
+fn document_text(cmd: &str, kind: &str, data: &[u8], until: Instant) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    if data.len() > MAX_DOCUMENT_BYTES || Instant::now() >= until {
+        return None;
+    }
+    let mut child = Command::new("sh").args(["-c", &format!("{cmd} {kind}")]).env_clear()
+        .envs(std::env::vars().filter(|(k, _)| ["PATH", "HOME", "LANG", "TMPDIR", "PYTHONPATH", "LINUXAI_OCR_LANG"].contains(&k.as_str())))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    let (mut stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+    let data = data.to_vec();
+    std::thread::spawn(move || { let _ = stdin.write_all(&data); });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.take(MAX_DOCUMENT_TEXT).read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok();
+    let mut status = None;
+    while out.is_some() && status.is_none() && Instant::now() < until {
+        status = child.try_wait().ok()?;
+        if status.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if status.is_none() {
+        // SAFETY: the group was made for this child, which hasn't been waited for, so its number is still its own.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        return None;
+    }
+    status.filter(|s| s.success())?;
+    out.map(|o| String::from_utf8_lossy(&o).trim().to_string()).filter(|t| !t.is_empty())
+}
+
 fn sha256(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -206,6 +266,10 @@ fn header_text(v: &mail_parser::HeaderValue) -> String {
 
 /// Everything that can be known about a message without a model.
 pub fn read_message(raw: &[u8], authserv_id: Option<&str>) -> Result<Value, String> {
+    read_message_with(raw, authserv_id, &std::env::var("LINUXAI_DOCUMENT_CMD").unwrap_or_else(|_| "cortex document".into()))
+}
+
+fn read_message_with(raw: &[u8], authserv_id: Option<&str>, document_cmd: &str) -> Result<Value, String> {
     let msg = MessageParser::default().parse(raw).ok_or("not an email message")?;
     let (from_name, from_addr) = msg.from().and_then(|a| a.first())
         .map(|a| (a.name.as_deref().unwrap_or("").to_string(), a.address.as_deref().unwrap_or("").to_lowercase()))
@@ -226,12 +290,15 @@ pub fn read_message(raw: &[u8], authserv_id: Option<&str>) -> Result<Value, Stri
     };
     let mut attachments = Vec::new();
     let mut extra = Vec::new();
+    let until = Instant::now() + DOCUMENT_TIME;
     for part in msg.attachments() {
         let data = part.contents();
         let ctype = part.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or(""))).unwrap_or_else(|| "application/octet-stream".into());
         let name = clean_text(part.attachment_name().unwrap_or("attachment"), Some(120));
-        let text = if ctype == "application/pdf" || name.to_lowercase().ends_with(".pdf") {
-            pdf_text(data)
+        let text = if let Some(kind) = document_kind(&name, &ctype) {
+            // Without the reader, a PDF's own text can still be had.
+            document_text(document_cmd, kind, data, until).or_else(|| if kind == "pdf" { pdf_text(data) } else { None })
+                .filter(|t| !t.trim().is_empty())
         } else if part.is_text_html() {
             part.text_contents().map(|h| {
                 let (t, n) = sanitize_html(h);
@@ -244,7 +311,8 @@ pub fn read_message(raw: &[u8], authserv_id: Option<&str>) -> Result<Value, Stri
             None
         };
         attachments.push(json!({"filename": name, "type": ctype, "bytes": data.len(), "sha256": sha256(data),
-                                "text_extracted": text.is_some()}));
+                                // A scan nothing could be read from still says so in the text, but it isn't text.
+                                "text_extracted": text.as_deref().is_some_and(|t| !t.starts_with("[No text from page"))}));
         if let Some(t) = text {
             extra.push(format!("[attachment {name}]\n{}", clean_text(&t, None)));
         }
@@ -609,11 +677,16 @@ fn supersede(api: &dyn Api, new_id: &str, load: &Value, source: &Value) -> Optio
 // Into the core
 // ---------------------------------------------------------------------------------------------
 
+/// The name a raw email is kept under: its hash.
+fn raw_name(raw: &[u8]) -> String {
+    sha256(raw).chars().take(32).collect()
+}
+
 pub fn store_raw(raw: &[u8], mail_dir: &Path) -> std::io::Result<String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(mail_dir)?;
     std::fs::set_permissions(mail_dir, std::fs::Permissions::from_mode(0o700))?;
-    let name: String = sha256(raw).chars().take(32).collect();
+    let name = raw_name(raw);
     std::fs::write(mail_dir.join(format!("{name}.eml")), raw)?;
     Ok(name)
 }
@@ -654,13 +727,14 @@ pub fn ingest(raw: &[u8], api: &dyn Api, cfg: &MailConfig) -> Result<Value, Stri
 
 /// [`ingest`], noting which folder on the server the email is in, so it can be sorted later.
 pub fn ingest_in(raw: &[u8], api: &dyn Api, cfg: &MailConfig, mailbox: Option<&str>) -> Result<Value, String> {
-    let info = read_message(raw, cfg.authserv_id.as_deref())?;
-    let raw_name = store_raw(raw, &cfg.mail_dir).map_err(|e| format!("storing the raw email: {e}"))?;
+    let raw_name = raw_name(raw);
     let key = |part: &str| format!("mail:{raw_name}:{part}");
     let done = api.call("find", json!({"spec": {"type": "message", "handle": key("message"), "where": {"ingested": true}}}));
     if let Some(m) = done["found"].as_array().and_then(|f| f.first()) {
         return Ok(json!({"message": m["id"], "already_in": true}));
     }
+    let info = read_message(raw, cfg.authserv_id.as_deref())?; // after the check: attached scans take a while to read
+    store_raw(raw, &cfg.mail_dir).map_err(|e| format!("storing the raw email: {e}"))?;
     let (facts, extract_error) = extract(&info, &cfg.extract_cmd);
     let mut source = info["source"].clone();
     source["raw_sha256"] = json!(raw_name);
@@ -923,6 +997,48 @@ mod tests {
         assert!(info["text"].as_str().unwrap().contains("Ref HL-2209"));
         assert_eq!(info["attachments"][0]["filename"], "ratecon.txt");
         assert_eq!(info["attachments"][0]["sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn office_attachments_are_read_by_the_document_reader_without_this_services_secrets() {
+        let xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        let read = |cmd: &str, name: &str, ctype: &str| {
+            read_message_with(&email(&[], None, Some("See attached."), "", Some((name, ctype, "PK-bytes"))), None, cmd).unwrap()
+        };
+        // The kind goes to the reader as its argument, the bytes on stdin; a name without an ending goes by its type.
+        for (name, ctype, kind) in [("Loads.XLSX", "application/octet-stream", "xlsx"), ("loads", xlsx, "xlsx"), ("rate.docx", "text/plain", "docx")] {
+            let info = read("f() { echo \"kind $1 bytes $(cat)\"; }; f", name, ctype);
+            assert!(info["text"].as_str().unwrap().contains(&format!("[attachment {name}]\nkind {kind} bytes PK-bytes")), "{info}");
+            assert_eq!(info["attachments"][0]["text_extracted"], true);
+        }
+        // A name is a stranger's: it never reaches the command. Other kinds of file aren't read.
+        for name in ["x.docx;echo owned", "x.exe", "x.doc"] {
+            let info = read("f() { echo ran; }; f", name, "application/octet-stream");
+            assert_eq!((info["attachments"][0]["text_extracted"].as_bool(), info["text"].as_str()), (Some(false), Some("See attached.")), "{name}");
+        }
+        // Nothing from this service's environment but what a reader needs.
+        std::env::set_var("LINUXAI_TEST_SECRET_FOR_READER", "hunter2");
+        let info = read("f() { env; }; f", "a.docx", xlsx);
+        assert!(info["text"].as_str().unwrap().contains("PATH=") && !info["text"].as_str().unwrap().contains("hunter2"), "{info}");
+        std::env::remove_var("LINUXAI_TEST_SECRET_FOR_READER");
+        // A reader that fails, or a scan it could read nothing from, isn't text.
+        assert_eq!(read("f() { echo partial; exit 1; }; f", "a.docx", xlsx)["attachments"][0]["text_extracted"], false);
+        let scan = read("f() { echo '[No text from page 1: no words found in the picture.]'; }; f", "a.pdf", "application/pdf");
+        assert_eq!(scan["attachments"][0]["text_extracted"], false);
+        assert!(scan["text"].as_str().unwrap().contains("No text from page 1"));
+    }
+
+    #[test]
+    fn a_document_reader_that_hangs_is_stopped_with_what_it_started() {
+        let mark = format!("{}", 7_000_000 + std::process::id());
+        let t = Instant::now();
+        assert!(document_text(&format!("sleep {mark} & sleep {mark}; :"), "docx", b"x", t + Duration::from_millis(400)).is_none());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(200));
+        let left = std::fs::read_dir("/proc").unwrap().flatten()
+            .filter(|p| std::fs::read(p.path().join("cmdline")).map(|c| c == format!("sleep\0{mark}\0").into_bytes()).unwrap_or(false)).count();
+        assert_eq!(left, 0, "both sleeps are gone");
+        assert!(document_text("cat; :", "docx", b"x", Instant::now()).is_none(), "no time left, not started");
     }
 
     #[test]

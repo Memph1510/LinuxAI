@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, ui
+from . import __version__, files, ui
 from .config import Config
 from .memory import Memory
 from .tools import Toolbox, time_ago
@@ -83,6 +83,13 @@ def use_models(config: Config, core, job: str) -> None:
         config.model = jobs[job]["uses"]
     if jobs.get("thinking_effort", {}).get("uses"):
         config.effort = jobs["thinking_effort"]["uses"]
+
+
+def decider(core):
+    """Who makes the mind's quick decisions, looked up each time so a change needs no restart ("off": nobody)."""
+    def uses() -> str:
+        return next((j["uses"] for j in core.request("models")["jobs"] if j["job"] == "quick_decisions"), "off")
+    return uses
 
 
 def connect_core():
@@ -356,7 +363,7 @@ def mind(config: Config) -> None:
 
     state = Path(os.environ.get("LINUXAI_MIND_STATE") or
                  Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "linuxai" / "mind.json")
-    mind_ = Mind(agent, core, state=state)
+    mind_ = Mind(agent, core, state=state, decider=decider(core))
     lock = threading.Lock()
 
     def tick_now_and_then() -> None:  # what's batched gets handled even when nothing new arrives
@@ -517,6 +524,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     p.add_argument("intent", nargs="*", help="do this one thing and exit (omit for the interactive shell)")
     args = p.parse_args(argv)
+    if len(args.intent) == 2 and args.intent[0] == "document" and "." + args.intent[1].lower() in files.DOCUMENTS:
+        sys.exit(files.read_stdin(args.intent[1]))  # before any settings or keys are read
 
     config = Config()
     for k in ("mode", "model", "effort"):

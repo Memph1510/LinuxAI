@@ -18,11 +18,13 @@ pub const PICTURE_BACKENDS: [&str; 3] = ["local_gpu", "paid", "local_cpu"];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// (job, what it's for, the environment variable it has always read, the default)
-pub const JOBS: [(&str, &str, &str, &str); 9] = [
+pub const JOBS: [(&str, &str, &str, &str); 10] = [
     ("thinking", "the AI you talk with", "LINUXAI_MODEL", "claude-opus-5-5"),
     ("thinking_effort", "how hard it thinks", "LINUXAI_EFFORT", "high"),
     ("background", "the AI working behind the scenes (email, events, plans that need judgment)", "LINUXAI_MIND_MODEL", ""),
     ("reading_email", "turning each email into claims", "LINUXAI_EXTRACT_MODEL", ""),
+    ("quick_decisions", "small choices made before the background AI is woken: off, local:<name>, jev or openai (the last two send the text to that company)",
+     "LINUXAI_DECIDE_MODEL", "off"),
     ("pictures", "making pictures from a description, in order of preference", "LINUXAI_IMAGE_ORDER", "local_gpu,paid,local_cpu"),
     ("speech_to_text", "your voice to text (a whisper.cpp model file)", "LINUXAI_WHISPER_MODEL", "~/.local/share/linuxai/models/ggml-base.en.bin"),
     ("looking_at_files", "the one look at each photo, video or recording when it's saved", "LINUXAI_LOOK_MODEL", "claude-haiku-5-5"),
@@ -64,6 +66,11 @@ fn check(job: &str, v: &str) -> Result<(), String> {
     match job {
         _ if v.is_empty() => Ok(()), // back to the environment or default
         "thinking_effort" if !EFFORTS.contains(&v) => Err(format!("effort is one of {}", EFFORTS.join(", "))),
+        "quick_decisions" => match v.split_once(':').unwrap_or((v, "")) {
+            ("off" | "jev" | "openai", "") => Ok(()),
+            ("local" | "jev" | "openai", m) if !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) => Ok(()),
+            _ => Err("quick decisions are made by off, local:<name>, jev or openai (jev:<model> to pick one)".into()),
+        },
         "pictures" => {
             let parts: Vec<&str> = v.split(',').map(str::trim).collect();
             match parts.iter().find(|p| !PICTURE_BACKENDS.contains(p)) {
@@ -260,6 +267,11 @@ mod tests {
         let job = |t: &Value, j: &str| t["jobs"].as_array().unwrap().iter().find(|x| x["job"] == j).cloned().unwrap();
         let t = c.handle(&json!({"op": "models"}));
         assert_eq!(job(&t, "speaking")["uses"], "espeak-ng");
+        assert_eq!(job(&t, "quick_decisions")["uses"], "off", "nothing decides, or leaves the machine, until the human says so");
+        for (v, ok) in [("local:qwen3-4b", true), ("jev", true), ("jev:jev-1.16.0", true), ("openai", true), ("off", true),
+                        ("local", false), ("local:", false), ("off:x", false), ("claude", false), ("jev:a b", false)] {
+            assert_eq!(check("quick_decisions", v).is_ok(), ok, "{v}");
+        }
         let bg = job(&t, "background");
         assert_eq!(bg["uses"], job(&t, "thinking")["uses"], "background follows thinking unless set");
         assert_eq!(bg["from"], "same as thinking");
