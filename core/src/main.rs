@@ -22,6 +22,7 @@ mod calendar;
 mod client;
 mod compositor;
 mod craft;
+mod decisions;
 mod core;
 mod crash;
 mod engine;
@@ -425,6 +426,23 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&r).unwrap());
             Ok(())
         }
+        Some("decisions") => (|| {
+            // linuxai-core decisions | linuxai-core decisions answer <number> <right> [why]: the small model's guesses, and yours.
+            let c = client::Client::new(arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(default_socket));
+            if args.get(2).map(String::as_str) != Some("answer") {
+                let r = c.request("decisions", json!({}))?;
+                println!("{}", decisions::show(r["decisions"].as_array().map(Vec::as_slice).unwrap_or(&[])));
+                return Ok(());
+            }
+            let words: Vec<&str> = args[3..].iter().map(String::as_str).take_while(|a| *a != "--socket").collect();
+            let r = c.request("decision_answer", json!({"source": "human", "n": words.first().and_then(|n| n.parse::<i64>().ok()),
+                "right": words.get(1), "why": words.get(2..).unwrap_or(&[]).join(" ")}))?;
+            if r["ok"] != true {
+                return Err(std::io::Error::other(r["error"].as_str().unwrap_or("the core said no").to_string()));
+            }
+            println!("{}", if r["was_right"] == true { "Noted: it was right." } else { "Noted: it was wrong, and it learns your answer." });
+            Ok(())
+        })(),
         Some("browser") => browser::run(
             arg(&args, "--socket").map(PathBuf::from).unwrap_or_else(browser::default_socket),
             arg(&args, "--profile").map(PathBuf::from).unwrap_or_else(browser::default_profile),

@@ -11,9 +11,9 @@ Who decides is the human's choice, the `quick_decisions` job in the core's model
   jev[:<model>]       TypeSafe's Jev; the text is sent to them (TYPESAFE_API_KEY)
   openai[:<model>]    OpenAI's Decisions API; the text is sent to them (OPENAI_API_KEY)
 
-A decision is a guess, however sure it says it is: it's never the reason something is dropped or done. The background AI
-grades the guesses it's shown, and those grades are what the small model learns from (Lessons): the next time something
-similar comes up, it's given the earlier cases with their right answers and the reasons.
+A decision is a guess, however sure it says it is: it's never the reason something is dropped or done. What it learns from
+(Lessons) is what the human said and what really happened, never what the large model thought: the next time something
+similar comes up, it's given those earlier cases.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -115,45 +116,61 @@ def _words(text: str) -> set[str]:
 
 
 class Lessons:
-    """The growing pool the small model draws from: cases the larger model graded, with the right answer and why, and
-    how often each kind of question has been answered right lately. Kept on this machine in one file."""
+    """The growing pool the small model draws from: earlier cases with what the human said about them or how they turned
+    out, and how often each kind of question has been guessed right lately. Kept on this machine in one file.
 
-    KEEP, SHOW, RULES, RECENT = 400, 4, 8, 20
+    A case has a right answer only when that's certain. Otherwise it keeps the human's own words, or what happened, and
+    claims no more than that."""
+
+    KEEP, SHOW, RECENT, OPEN = 400, 4, 20, 100
 
     def __init__(self, path: Path | str | None = None):
         self.path = Path(path) if path else None
         self.cases: list[dict] = []
         self.record: dict[str, list[bool]] = {}
+        self.open: dict[str, dict] = {}  # plan id -> the situation it was about, until it's known how it turned out
         if self.path and self.path.exists():
             try:
                 kept = json.loads(self.path.read_text())
-                self.cases, self.record = kept["cases"], kept["record"]
+                # A case that doesn't say who taught it is from when the large model graded: not learned from any more.
+                self.cases = [c for c in kept["cases"] if c.get("by") in ("human", "outcome")]
+                self.record = kept["record"] if len(self.cases) == len(kept["cases"]) else {}
+                self.open = kept.get("open") or {}
             except (OSError, ValueError, KeyError) as e:
                 print(f"linuxai mind: couldn't read the lessons ({e}); starting a new pool", flush=True)
                 self.path.replace(self.path.with_suffix(".unreadable"))
 
-    def grade(self, q: Question, text: str, guessed: str, right: str, why: str = "", private: bool = True) -> None:
-        """What the larger model made of one guess. The newest grade of the same case replaces the older one."""
-        about = (q.about or text)[:600]
-        self.record[q.sort] = [*self.record.get(q.sort, []), guessed == right][-self.RECENT:]
-        same = next((c for c in self.cases if c["kind"] == q.sort and c["about"] == about), None)
-        if same:
-            self.cases.remove(same)
-            if same["right"] == right:  # answered well now because of the earlier lesson: its reason still counts
-                why = why or same["why"]
-        self.cases.append({"kind": q.sort, "about": about, "right": right, "why": why[:300], "private": private})
-        # Kept longest: what was corrected, then what's newest.
-        while len(self.cases) > self.KEEP:
-            self.cases.remove(next((c for c in self.cases if not c["why"]), self.cases[0]))
+    def learn(self, sort: str, about: str, by: str, right: str | None = None, why: str = "", private: bool = True,
+              guessed: str | None = None) -> bool:
+        """One case. `by`: "human" (`why` is what they said) or "outcome" (`why` is what happened). The newest about the same
+        thing replaces the older one, except that what the human said is never replaced by how something turned out, nor a
+        right answer they gave by a passing remark: both are kept."""
+        about = about[:600]
+        if by not in ("human", "outcome") or not (right or why):
+            return False
+        same = [c for c in self.cases if c["kind"] == sort and c["about"] == about]
+        if by != "human" and any(c["by"] == "human" for c in same):
+            return False
+        if right and guessed:
+            self.record[sort] = [*self.record.get(sort, []), guessed == right][-self.RECENT:]
+        for c in same:
+            if right or not (c["by"] == "human" and c["right"]):
+                self.cases.remove(c)
+        self.cases.append({"kind": sort, "about": about, "right": right, "why": why[:300], "by": by, "private": private})
+        while len(self.cases) > self.KEEP:  # what the human said is kept longest, then what's newest
+            self.cases.remove(next((c for c in self.cases if c["by"] != "human"), self.cases[0]))
+        return True
 
     def lately(self, q: Question) -> tuple[int, int]:
         r = self.record.get(q.sort, [])
         return sum(r), len(r)
 
     def like(self, q: Question, text: str, local: bool) -> list[dict]:
-        """The earlier cases of this question most like this one, by the uncommon words they share. Private ones only
-        for a model on this machine."""
-        cases = [c for c in self.cases if c["kind"] == q.sort and (local or not c["private"])]
+        """The earlier cases of this question most like this one, by the uncommon words they share. A hosted service never
+        gets a private case, nor the human's own words: only the answer they settled."""
+        cases = [c for c in self.cases if c["kind"] == q.sort]
+        if not local:
+            cases = [c | {"why": ""} if c["by"] == "human" else c for c in cases if not c["private"] and (c["right"] or c["by"] != "human")]
         words = [_words(c["about"] + " " + c["why"]) for c in cases]
         here = _words(q.about or text)
         rare = {w: math.log((len(cases) + 1) / (1 + sum(w in ws for ws in words))) + 0.1 for w in here}
@@ -162,81 +179,91 @@ class Lessons:
         best = sorted(range(len(cases)), key=lambda i: -score[i])[:self.SHOW]
         return [cases[i] for i in best if score[i] > 0]
 
-    def rules(self, q: Question, local: bool) -> str:
-        """The reasons given for this question, newest first and each once, with the answer each led to. For the larger
-        model, so it doesn't explain the same thing twice. (Shown to the small one as a list, they made it worse than
-        similar cases with their reasons: 15 of 20 against 18, docs/THINKING.md.)"""
-        seen: dict[str, str] = {}
-        for c in reversed(self.cases):
-            if c["kind"] == q.sort and c["why"] and (local or not c["private"]):
-                seen.setdefault(c["why"], c["right"])
-        return "\n".join(f"- {why}: {right}" for why, right in list(seen.items())[:self.RULES])
-
     def teach(self, text: str, questions: list[Question], local: bool) -> list[Question]:
         """The same questions, each with what was learned from similar cases put in front of it."""
+        def line(c: dict) -> str:
+            if c["right"]:
+                return f"\n- {c['about']} -> {c['right']}" + (f" ({c['why']})" if c["why"] else "")
+            return f"\n- {c['about']} -> " + (f"the person said: {c['why']}" if c["by"] == "human" else c["why"])
         out = []
         for q in questions:
             past = self.like(q, text, local)
-            said = "".join(f"\n- {c['about']} -> {c['right']}" + (f" ({c['why']})" if c["why"] else "") for c in past)
-            out.append(replace(q, ask=f"Earlier cases and their right answers:{said}\n\nNow the text at the top, by those rules. {q.ask}")
-                       if past else q)
+            head = "Earlier cases and their right answers:" if all(c["right"] for c in past) else "Earlier cases, with the right answer or what is known:"
+            out.append(replace(q, ask=f"{head}{''.join(map(line, past))}\n\nNow the text at the top, by those rules. {q.ask}") if past else q)
         return out
+
+    # -- a situation on this machine, from the guess to how it turned out --
+    def remember(self, plan_id: str, habit: str, q: Question, text: str, guessed: str | None, private: bool) -> None:
+        self.open.pop(plan_id, None)
+        self.open[plan_id] = {"habit": habit, "kind": q.sort, "about": (q.about or text)[:600], "guessed": guessed, "private": private}
+        while len(self.open) > self.OPEN:
+            self.open.pop(next(iter(self.open)))
+
+    def _settle(self, o: dict | None, by: str, right: str | None, why: str, private: bool = False) -> bool:
+        if not o or not self.learn(o["kind"], o["about"], by, right, why, private or o["private"], o["guessed"]):
+            return False
+        if right:
+            o["guessed"] = None  # one guess counts once in the track record
+        return True
+
+    def heard(self, kind: str, d: dict, steps: Callable[[str], list]) -> bool:
+        """An event that may teach something. Only what the core recorded as the human's own, and what really happened.
+        `steps`: what a habit does, looked up only when needed."""
+        human = d.get("by") == "human"
+        if kind == "decision.answered" and human:  # the human said what the right answer was (linuxai-core decisions)
+            return self.learn(str(d.get("kind")), str(d.get("about")), "human", d.get("right"), str(d.get("why") or ""),
+                              d.get("private") is not False, d.get("guess"))
+        if kind == "plan.answered" and human:
+            o = self.open.get(str(d.get("plan_id")))
+            if d.get("approved") == "always":
+                return self._settle(o, "human", "fix", "this can always be done without asking")
+            if d.get("approved") == "yes":
+                return False  # it was fine this once; whether to ask next time wasn't said
+            return self._settle(o, "human", None, f"\"{d.get('answer')}\" (asked: {str(d.get('question'))[:150]})", private=True)
+        if kind == "plan.failed":
+            return self._settle(self.open.get(str(d.get("plan_id"))), "outcome", None, "what was tried didn't work")
+        if kind in ("habit.learned", "habit.didnt_hold", "habit.retired"):
+            habit = str(d.get("habit"))
+            o = next((o for o in reversed(self.open.values()) if habit and o["habit"] == habit), None)
+            if not o:
+                return False
+            if kind == "habit.learned":  # it was dealt with and stayed away. By a fix? Only then is that the lesson
+                return _only_fixes(steps(habit)) and self._settle(o, "outcome", "fix", "the fix worked")
+            return self._settle(o, "outcome", None, "a fix was tried, but it didn't last")
+        return False
 
     def save(self) -> None:
         if not self.path:
             return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"cases": self.cases, "record": self.record}))
+        tmp.write_text(json.dumps({"cases": self.cases, "record": self.record, "open": self.open}))
         tmp.replace(self.path)
 
 
-@dataclass
-class Guess:
-    """A guess shown to the larger model, waiting for its grade."""
-    text: str
-    question: Question
-    choice: str
-    private: bool = True
+def _only_fixes(steps: Any) -> bool:
+    """Do these steps do something, without stopping to ask or think? (A step's parts may hold steps of their own.)"""
+    found: set[str] = set()
+
+    def walk(x: Any) -> None:
+        for s in x if isinstance(x, list) else []:
+            if isinstance(s, dict):
+                found.update(s)
+                for v in s.values():
+                    walk(v)
+    walk(steps)
+    return "do" in found and not found & {"ask", "think"}
 
 
-def show(guesses: dict[str, tuple[Guess, float]], lessons: Lessons) -> str:
-    """The guesses as the larger model sees them, each with how that kind of question has gone lately."""
+def show(guesses: dict[str, tuple[Question, str, float]], lessons: Lessons) -> str:
+    """The guesses (question, choice, how sure) as the larger model sees them, each with how that kind has gone lately."""
     lines = []
-    known = [f"- {sort}: {r}" for sort in dict.fromkeys(g.question.sort for g, _ in guesses.values())
-             for r in lessons.rules(Question(sort, ""), True).replace("- ", "", 1).split("\n- ") if r]
-    for key, (g, p) in guesses.items():
-        right, n = lessons.lately(g.question)
+    for key, (q, choice, p) in guesses.items():
+        right, n = lessons.lately(q)
         past = f"; right {right} of the last {n} times on this question" if n else "; no track record yet"
-        lines.append(f"- {key}: {g.question.ask} {g.choice} (says it's {p:.0%} sure{past})")
-    return (("Reasons the small model already has:\n" + "\n".join(known) + "\n\n" if known else "") + "A small model's quick guesses. They're often wrong even when they say they're sure: decide each from the facts "
-            "above first, then look at the guess.\n" + "\n".join(lines)
-            + "\nCall grade_guesses once: every wrong one with the right answer, and any right one whose reason it hasn't been "
-              "told (known reasons are above). Give each reason as a rule that would also settle the next similar case. It learns "
-              "only from that, and from both sides: told only why it was wrong, it swings to the other answer. Leave out the rest.")
-
-
-def grade(guesses: dict[str, tuple[Guess, float]], grades: list[dict], lessons: Lessons) -> str:
-    """Take the larger model's grades: a guess it doesn't list was right. Nothing is learned if any doesn't make sense."""
-    fixes, problems = {}, []
-    for w in grades:
-        g = guesses.get(str(w.get("guess")))
-        right, why = str(w.get("right") or "").strip().lower(), str(w.get("why") or "").strip()
-        if not g:
-            problems.append(f"there's no guess {w.get('guess')!r} (they are {', '.join(guesses)})")
-        elif not g[0].question.allows(right):
-            problems.append(f"{w['guess']}: the answers are {', '.join(g[0].question.options or ('yes', 'no'))}")
-        elif not why:
-            problems.append(f"{w['guess']}: say why, as a rule for next time")
-        else:
-            fixes[str(w["guess"])] = (right, why)
-    if problems:
-        return "Nothing noted. Fix these and call it again:\n- " + "\n- ".join(problems)
-    for key, (g, _) in guesses.items():
-        right, why = fixes.get(key, (g.choice, ""))
-        lessons.grade(g.question, g.text, g.choice, right, why, g.private)
-    lessons.save()
-    wrong = sum(right != guesses[k][0].choice for k, (right, _) in fixes.items())
-    return f"Noted: {wrong} wrong, {len(guesses) - wrong} right."
+        lines.append(f"- {key}: {q.ask} {choice} (says it's {p:.0%} sure{past})")
+    return ("A small model's quick guesses. They're often wrong even when they say they're sure: decide each from the facts "
+            "above first, then look at the guess.\n" + "\n".join(lines))
 
 
 # -- on this machine -----------------------------------------------------------------------------------------------
@@ -326,8 +353,8 @@ def situation(note: str, playbook: str = "") -> tuple[str, list[Question]]:
         Question("next", "What does this call for?", {
             "fix": "a small, routine fix the playbook already describes",
             "tell": "the person should hear about it or decide",
-            "nothing": "it's harmless or already over, so nothing needs doing"}),
-        Question("risky", "Could a wrong move here lose data, cost money or be hard to undo?")]
+            "nothing": "it's harmless or already over, so nothing needs doing"}, about=note),
+        Question("risky", "Could a wrong move here lose data, cost money or be hard to undo?", about=note)]
 
 
 def watched(note: str, items: list) -> tuple[str, list[Question]]:

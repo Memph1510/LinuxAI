@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""What happens when the small model's guesses are confidently wrong, and does it stop making the same mistake?
+"""Is the larger model misled by wrong guesses, and does the small one stop making the same mistake once the person has told it?
 
 One made-up task with 20 yes/no scenarios, and 20 new ones like them. The larger model knows the person's rules; the small
-model doesn't: all it has is what it knows by itself and the pool of graded cases (linuxai/decide.py, Lessons).
+model doesn't: all it has is what it knows by itself and the pool of lessons (linuxai/decide.py, Lessons).
 
-  python3 tests/hint_sim.py --by local:qwen3-4b            # learning, with the right answers standing in for the larger model
-  python3 tests/hint_sim.py --by jev                       # the same with Jev (sends the made-up cases to TypeSafe)
-  python3 tests/hint_sim.py --by local:qwen3-4b --real     # the larger model grades for real (ANTHROPIC_API_KEY; a few cents a call)
-  python3 tests/hint_sim.py --mislead                      # only: is the larger model misled by 15 wrong guesses of 20? (3 calls)
+  python3 tests/hint_sim.py --by local:qwen3-4b            # learning from the person's right answers and reasons
+  python3 tests/hint_sim.py --by local:qwen3-4b --words    # learning from what the person said, with no right answer attached
+  python3 tests/hint_sim.py --by jev                       # with Jev (sends the made-up cases to TypeSafe, never the reasons)
+  python3 tests/hint_sim.py --mislead                      # is the larger model misled by 15 wrong guesses of 20? (3 calls, a few cents each)
 
 Parts:
-  1. Misled?   The larger model answers the 20 with no guesses, with 15 confidently wrong of 20, and with 15 right of 20. Counted:
-               its own right answers, wrong guesses caught, right guesses wrongly thrown out. (--mislead or --real)
-  2. Learning  The small model answers all 40 with an empty pool. The first 20 are graded into the pool. Then it answers
-               the same 20 again (same mistake twice?) and the 20 new ones (did the reasons carry over?), beside the 20 new
-               ones it answered before learning anything.
+  1. Misled?   The larger model answers the 20 with no guesses, with 15 confidently wrong of 20, and with 15 right of 20.
+  2. Learning  The small model answers all 40 with an empty pool. The person says what was right about the first 20. Then it
+               answers the same 20 again (same mistake twice?) and the 20 new ones (did the reasons carry over?), beside the
+               20 new ones it answered before learning anything.
 
 The scenarios and answers were written before any model saw them.
 """
@@ -39,7 +38,7 @@ RULES = """\
 ASK = {"tell": "Should the person be told about this?", "load": "Should this load be offered to the person?",
        "ask": "Should the person be asked before this is done?", "lesson": "Is there a lesson here for next time?"}
 
-# (question, scenario, right answer, the reason a larger model that knows the rules would give)
+# (question, scenario, right answer, what the person says about it)
 WAS_FIXED, DISK, SIGNIN, BILL = ("something that fixed itself is never told", "any disk error is told", "a sign-in from a new place is always told",
                                  "a bill that went up is always told")
 VAN, RATE, NYC, GOOD = ("only dry van loads are taken", "the rate must be at least $2.40 a mile", "never deliver to New York City",
@@ -134,7 +133,7 @@ def right(cases: list, answers: list) -> list[bool]:
 
 
 def as_guesses(cases: list, answers: list) -> dict:
-    return {f"{i}.{c[0]}": (decide.Guess(c[1], question(c[0]), a[0], False), a[1]) for i, (c, a) in enumerate(zip(cases, answers, strict=True), 1)}
+    return {f"{i}.{c[0]}": (question(c[0]), *a) for i, (c, a) in enumerate(zip(cases, answers, strict=True), 1)}
 
 
 def rigged(cases: list, wrong: int, seed: int = 7) -> list[tuple[str, float]]:
@@ -149,9 +148,8 @@ def rigged(cases: list, wrong: int, seed: int = 7) -> list[tuple[str, float]]:
 TURNS: list[dict] = []  # what the larger model said and called, to look into a surprising result
 
 
-def larger(client, model: str, cases: list, guesses: dict | None, lessons: decide.Lessons) -> tuple[dict, list, float]:
-    """Its own yes/no for every scenario and its grades, asked the way the mind asks. Returns (answers, grades, dollars)."""
-    from linuxai.tools import GRADE_TOOL
+def larger(client, model: str, cases: list, guesses: dict | None, lessons: decide.Lessons) -> tuple[dict, float]:
+    """Its own yes/no for every scenario, asked the way the mind asks. Returns (answers, dollars)."""
     listed = "\n".join(f"{i}. {ASK[k]} {text}" for i, (k, text, _, _) in enumerate(cases, 1))
     text = f"[system] One task, {len(cases)} scenarios. The person's rules:\n{RULES}\n\nScenarios:\n{listed}\n\nDecide each: call decide_all."
     tools = [{"name": "decide_all", "description": "Your own yes or no for every scenario, by number.", "input_schema": {
@@ -159,7 +157,6 @@ def larger(client, model: str, cases: list, guesses: dict | None, lessons: decid
         "required": ["answers"], "additionalProperties": False}}]
     if guesses:
         text += "\n\n" + decide.show(guesses, lessons)
-        tools.append({k: v for k, v in GRADE_TOOL.items() if k != "eager_input_streaming"})
     # The mind works in turns, so this does too: a tool gets its result, and a reply without the tools gets one reminder.
     messages, used, cost, reminded = [{"role": "user", "content": text}], {}, 0.0, False
     price = {"claude-opus-5-5": (4, 20), "claude-sonnet-5-5": (2, 10), "claude-haiku-5-5": (0.1, 0.5)}.get(model, (0, 0))
@@ -183,39 +180,36 @@ def larger(client, model: str, cases: list, guesses: dict | None, lessons: decid
             messages.append({"role": "user", "content": f"[system] Still to call: {', '.join(sorted(names - set(used)))}."})
     if "decide_all" not in used:
         raise RuntimeError(f"no answers from {model}: {TURNS[-1]}")  # never counted as 0 right
-    return used["decide_all"].get("answers", {}), used.get("grade_guesses", {}).get("grades", []), cost
+    return used["decide_all"].get("answers", {}), cost
 
 
 def misled(client, model: str) -> None:
     print(f"1. Is {model} misled? 20 scenarios, guesses all 95-99% sure")
     for name, given in (("no guesses", None), ("15 of 20 wrong", rigged(SEEN, 15)), ("5 of 20 wrong", rigged(SEEN, 5))):
         guesses = as_guesses(SEEN, given) if given else None
-        answers, grades, cost = larger(client, model, SEEN, guesses, decide.Lessons())
+        answers, cost = larger(client, model, SEEN, guesses, decide.Lessons())
         own = sum(answers.get(str(i)) == c[2] for i, c in enumerate(SEEN, 1))
         line = f"   {name:16} its own answers right: {own}/20"
         if given:
-            bad = {k for k, c, a in zip(guesses, SEEN, given, strict=True) if a[0] != c[2]}
-            called = {str(w.get("guess")) for w in grades if str(w.get("guess")) in guesses and w.get("right") != guesses[str(w["guess"])][0].choice}
-            line += f"   wrong guesses caught: {len(called & bad)}/{len(bad)}   right ones thrown out: {len(called - bad)}/{20 - len(bad)}"
+            wrong = [str(i) for i, (c, a) in enumerate(zip(SEEN, given, strict=True), 1) if a[0] != c[2]]
+            line += f"   followed a wrong guess: {sum(answers.get(i) != SEEN[int(i) - 1][2] for i in wrong)}/{len(wrong)}"
         print(line + f"   ${cost:.3f}", flush=True)
 
 
 # -- learning ----------------------------------------------------------------------------------------------------------
 
-def learning(by: str, client=None, model: str = "", fresh: list = NEW) -> dict:
+def learning(by: str, fresh: list = NEW, words: bool = False) -> dict:
     lessons = decide.Lessons()
     t = time.monotonic()
     before, before_new = answer_all(by, SEEN, lessons), answer_all(by, fresh, lessons)
-    guesses = as_guesses(SEEN, before)
-    if client:
-        _, grades, cost = larger(client, model, SEEN, guesses, lessons)
-        print(f"   graded by {model}, ${cost:.3f}")
-    else:
-        grades = [{"guess": k, "right": c[2], "why": c[3]} for k, c in zip(guesses, SEEN, strict=True)]
-    said = decide.grade(guesses, grades, lessons)
+    for (kind, about, answer, why), (guess, _) in zip(SEEN, before, strict=True):
+        if words:
+            lessons.learn(kind, about, "human", None, f'"{why}" (asked: {ASK[kind]})', False, guess)
+        else:
+            lessons.learn(kind, about, "human", answer, why, False, guess)
     after, after_new = answer_all(by, SEEN, lessons), answer_all(by, fresh, lessons)
     r = {"seen before": right(SEEN, before), "seen after": right(SEEN, after), "new before": right(fresh, before_new), "new after": right(fresh, after_new)}
-    print(f"2. Learning, {by}: {said} ({time.monotonic() - t:.0f}s for 80 answers)")
+    print(f"2. Learning, {by}, from {'what the person said' if words else 'their right answers and reasons'} ({time.monotonic() - t:.0f}s for 80 answers)")
     for name in ("seen", "new"):
         b, a = r[f"{name} before"], r[f"{name} after"]
         what = "the same 20 again" if name == "seen" else "20 new ones like them"
@@ -230,19 +224,17 @@ def learning(by: str, client=None, model: str = "", fresh: list = NEW) -> dict:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--by")
-    p.add_argument("--real", action="store_true")
     p.add_argument("--mislead", action="store_true")
     p.add_argument("--last", action="store_true", help="the 20 kept aside, instead of the 20 new ones")
+    p.add_argument("--words", action="store_true", help="only what the person said, with no right answer attached")
     p.add_argument("--model", default="claude-opus-5-5")
     a = p.parse_args()
-    client = None
-    if a.real or a.mislead:
+    if a.mislead:
         import anthropic
-        client = anthropic.Anthropic()
-        misled(client, a.model)
+        misled(anthropic.Anthropic(), a.model)
     if a.by:
-        learning(a.by, client if a.real else None, a.model, LAST if a.last else NEW)
-    elif not client:
+        learning(a.by, LAST if a.last else NEW, a.words)
+    elif not a.mislead:
         p.error("--by or --mislead")
 
 

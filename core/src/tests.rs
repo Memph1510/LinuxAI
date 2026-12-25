@@ -2137,3 +2137,43 @@ fn the_safety_monitor_notes_risky_steps_of_outside_plans_and_runs_them_anyway() 
     // Only the core keeps these records: nobody else can write or rewrite one.
     assert!(crate::peer::may_write(Some(54321), "safety_note", &json!({"what": "nothing"}), None).is_err());
 }
+
+#[test]
+fn only_the_human_says_which_guesses_were_right() {
+    // The owner, 2026-12-25: the small model learns from his answers and real outcomes, not from the AI's opinion.
+    let (c, _fake) = core();
+    let note = |about: &str| c.handle(&json!({"op": "decision_note", "kind": "next", "ask": "What does this call for?", "about": about,
+        "options": ["fix", "tell", "nothing"], "guess": "nothing", "p": 0.97, "private": false, "outside": false, "source": "ai"}));
+    assert_eq!(note("The service smartd just failed.")["n"], 1);
+    assert_eq!(note("The service cups just failed.")["n"], 2);
+    assert_eq!(c.handle(&json!({"op": "decision_note", "guess": "maybe"}))["ok"], false);
+    let answer = |n: i64, right: &str, source: &str| c.handle(&json!({"op": "decision_answer", "n": n, "right": right, "why": "disk trouble is told", "source": source}));
+    assert!(answer(1, "tell", "ai")["ok"] == false && answer(1, "yes", "human")["ok"] == false && answer(7, "tell", "human")["ok"] == false);
+    assert!(c.mem.events_of_kind("decision.answered").is_empty());
+    let r = answer(1, "Tell", "human");
+    assert!(r["ok"] == true && r["was_right"] == false, "{r}");
+    let ev = c.mem.events_of_kind("decision.answered");
+    assert_eq!((ev.len(), &ev[0]["data"]["right"], &ev[0]["data"]["by"], &ev[0]["data"]["why"]), (1, &json!("tell"), &json!("human"), &json!("disk trouble is told")));
+    let list = c.handle(&json!({"op": "decisions"}));
+    let shown = crate::decisions::show(list["decisions"].as_array().unwrap());
+    assert!(shown.contains("smartd") && shown.contains("guessed: nothing (97% sure)") && shown.contains("you said: tell"), "{shown}");
+    // The AI can't write one as an ordinary record, and only the latest are kept.
+    assert!(crate::peer::may_write(Some(54321), "decision", &json!({"right": "fix"}), None).is_err());
+    for i in 0..205 {
+        note(&format!("event {i}"));
+    }
+    assert_eq!(c.mem.objects_of("decision", 1000).len(), 200);
+    assert_eq!(note("last")["n"], 208);
+}
+
+#[test]
+fn an_approval_s_answer_says_how_it_was_read() {
+    for (said, read) in [("always", "always"), ("yes", "yes"), ("no, tell me first", "no")] {
+        let (c, _fake) = core();
+        let r = c.submit(&json!({"plan": "change", "assess": {"confidence": 0.9, "consequences": ["a setting changes"], "outcomes": ["fine"]},
+                                 "steps": [{"do": "set", "what": "power.profile", "to": "performance"}]}), "ai");
+        c.handle(&json!({"op": "answer", "plan_id": r["result"]["plan_id"], "text": said, "source": "human"}));
+        let ev = c.mem.events_of_kind("plan.answered");
+        assert_eq!((&ev[0]["data"]["approved"], &ev[0]["data"]["by"]), (&json!(read), &json!("human")));
+    }
+}

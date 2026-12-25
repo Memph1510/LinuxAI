@@ -69,43 +69,53 @@ writing. A quick decision writes nothing: it picks one of a few fixed answers, a
 The local question format was chosen on these same events; Jev's run was its first and only one. The right answers are
 one person's reading. OpenAI's API hasn't been run.
 
-### Learning from wrong guesses
+### Learning from you and from what happened
 
-A small model that guesses from what it knows makes the same mistake every time. So in `hint` mode:
+A small model that guesses from what it knows makes the same mistake every time. So there's a **growing pool** it draws
+from (`decide_lessons.json` beside `mind.json`, on this machine, 400 cases): before it guesses, the four most similar
+earlier cases are put in front of the question. What goes in, in `note` and `hint` mode alike (nothing while quick decisions are `off`):
 
-> **Don't turn `hint` on with Claude yet (Dec 25, 2026).** The API refused every simulated turn that showed guesses and
-> asked for grades with reasons (category `reasoning_extraction`: it "seems to violate" the terms on "duplicating model
-> outputs"). The live AI sends the same text and tool. It hasn't been tried there, but a refused turn just ends, so the
-> event could go unhandled. `note` (the default) doesn't send guesses. Whether this use is allowed is for Anthropic to
-> say, and the prompt isn't to be reworded to get past it.
+| What teaches | What's kept |
+|---|---|
+| You say what was right: `linuxai-core decisions` lists the recent guesses, `linuxai-core decisions answer 12 tell always tell me about disk trouble` answers one | the right answer, and your reason |
+| You answer a question about a situation on the machine | your words as you said them. No answer is read into them |
+| You say "always" when asked for approval in such a situation | `fix`. A plain "yes" teaches nothing: whether to ask next time wasn't said |
+| A fix worked: it checked its own result, or the situation stayed away (the same rule as habits) | `fix` |
+| A fix failed, or the situation came back too soon | that it didn't work or didn't last, with no right answer claimed |
 
-1. The background AI sees each guess marked as a guess, with **how that kind of question has gone lately** ("right 5 of
-   the last 20 times"), and is told to decide from the facts first.
-2. It **grades** them (`grade_guesses`): each wrong one with the right answer and the reason as a rule, and the reason
-   for a right one the small model hasn't been told yet.
-3. The grades go into a **growing pool** (`decide_lessons.json`, on this machine, 400 cases). Next time, the four most
-   similar graded cases, with their answers and reasons, are put in front of the question. Cases that may quote an
-   email never go to a hosted service.
+- **Only you and events teach.** The core records who answered, and an answer the AI gave or passed on teaches nothing. The
+  background AI isn't asked for its opinion of the guesses. (Until Dec 25, 2026 it graded them; Anthropic's API refused
+  every simulated turn that asked for it, category `reasoning_extraction`, and the owner chose this instead.)
+- **You outrank outcomes**: how something turned out never replaces what you said about it. Your newest answer replaces your
+  older one.
+- **What stays here**: your own words and reasons, and any case that may quote an email, only ever reach a local model. A
+  hosted service gets the machine's own situations and watched-page rows with the right answer, without your reason.
+- **What isn't learned by itself**: watched-page rows, finished work and requests have no outcome that settles the guess, so
+  those are taught only with `linuxai-core decisions answer`. So is anything you say in conversation: the AI puts that in
+  the playbooks, not here.
 
-The pool holds what the larger model said, so it's only as right as its grades. A newer grade of the same case replaces
-the older one.
+> **`hint` hasn't been tried with Claude since the grading was taken out (Dec 25, 2026).** It now shows the guesses and
+> their track record and asks nothing back. If a turn is refused anyway, it just ends and the event could go
+> unhandled, so stay on `note` (the default, which sends no guesses) until it's been tried.
 
-`python3 tests/hint_sim.py --by local:qwen3-4b` runs it: 20 yes/no scenarios that turn on the person's own rules, which
-the small model isn't told, then the same 20 again and new ones. With the right answers standing in for the larger model:
+`python3 tests/hint_sim.py --by local:qwen3-4b --last` runs it: 20 yes/no scenarios that turn on the person's own rules,
+which the small model isn't told; the person says what was right; then the same 20 again and 20 new ones that weren't
+used while choosing how lessons are shown. Made-up cases, Dec 25, 2026:
 
-| Right, before and after | Qwen3 4B | Jev |
+| Right, before and after | The same 20 again | 20 new ones |
 |---|---|---|
-| The same 20 again | 13 to 20 | 13 to 20 (15 to 20 in a second run) |
-| 20 new ones, used while choosing how to show lessons | 12 to 18 | 14 to 20 |
-| **20 new ones kept aside until the end** | **12 to 15** | **14 to 19** |
+| Qwen3 4B, right answers with reasons | 13 to 20 | 12 to 15 |
+| Qwen3 4B, only the person's words (`--words`) | 13 to 17 | 12 to 15 |
+| Jev, right answers **with reasons** | 13 to 20 | 14 to 19 |
 
-Neither repeated a graded mistake on the same case. Jev's answers vary by a point or two between runs.
+Jev was measured before reasons were kept on this machine; without them it hasn't been measured, and may learn less. All of this is with
+20 lessons at once. Yours come one at a time, so the pool starts out empty and grows slowly.
 
 Two things that didn't work with Qwen3 4B: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
-12 of 20, no gain), and listing the rules on their own (14 of 20).
+12 of 20, no gain), and listing the rules on their own (14 of 20). So it's worth answering a right guess now and then, too.
 
-**With the real larger model**: shown no guesses, it got 20 of 20 right. With guesses it was refused every time (above), so
-whether it's misled by 15 confidently wrong guesses of 20, and how good its grades are, is still not known.
+**The larger model** got 20 of 20 right when shown no guesses. Whether 15 confidently wrong guesses of 20 mislead it isn't
+known (`--mislead`).
 
 ### Expectations: an exchange is decided ahead, not reread
 
@@ -312,7 +322,7 @@ one (including a habit replaying them). Messages about no particular situation a
 |---|---|---|
 | `LINUXAI_MIND` | `ladder` | `full` restores one fresh conversation per event |
 | `LINUXAI_DECIDE_MODEL` | `off` | who makes quick decisions, unless you've chosen in the models table |
-| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first (Claude refuses it for now, see above) |
+| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first (not tried with Claude since it changed, see above) |
 | `LINUXAI_MIND_BATCH` | `600` | the most seconds routine work waits to be batched |
 | `LINUXAI_HABIT_AFTER` | `1` | fixes that held before a solution is replayed without the model |
 | `LINUXAI_FOLD_HOURS` | `24` | a repeat of a situation within this many hours of the last message about it is folded into that message |

@@ -99,9 +99,6 @@ class Mind:
         self.decide_mode = os.environ.get("LINUXAI_DECIDE", "note")
         self.decide_again_at = 0.0
         self.lessons = decide.Lessons(Path(state).with_name("decide_lessons.json") if state else None)
-        self.guesses: dict[str, tuple[decide.Guess, float]] = {}  # shown to the AI in this turn, not graded yet
-        if decider and self.decide_mode == "hint":
-            agent.toolbox.grade_guesses = self._grade
         self.core = core
         self.strategy = strategy or os.environ.get("LINUXAI_MIND", "ladder")
         self.clock = clock
@@ -172,6 +169,7 @@ class Mind:
 
     # ---- events -----------------------------------------------------------------------------------
     def on_event(self, ev: dict) -> None:
+        self._hear(ev)
         try:
             self._dispatch(ev)
         except Exception as e:  # noqa: BLE001 - whatever failed, the event is kept and tried again
@@ -280,31 +278,51 @@ class Mind:
             print(f"linuxai mind: no quick decision ({e}); going without for 10 minutes", flush=True)
             return None
 
+    def _hear(self, ev: dict) -> None:
+        """What the human said and how things turned out, for the small model's lessons. Never holds up the event."""
+        if not self.decider:
+            return
+        try:
+            if self.lessons.heard(str(ev.get("kind")), ev.get("data") or {}, self._habit_steps):
+                self.lessons.save()
+        except Exception as e:  # noqa: BLE001 - a lesson missed is not work missed
+            print(f"linuxai mind: couldn't learn from '{ev.get('kind')}' ({e})", flush=True)
+
+    def _habit_steps(self, habit: str) -> list:
+        return next((h.get("steps") or [] for h in self.core.request("habits").get("habits") or [] if h.get("key") == habit), [])
+
     def _run_with(self, kind: str, abouts: list[tuple[str, list]], text: str, effort: str | None = None, outside: bool = False,
-                  private: bool = True) -> None:
+                  private: bool = True, plan: tuple[str, str] | None = None) -> None:
         """A turn with a quick decision beside it about each thing it covers. `private`: may quote someone's email or the
-        human's business, so it's only ever read on this machine."""
+        human's business, so it's only ever read on this machine. `plan`: its id and the situation's name, to learn later how
+        it turned out."""
         hint = self.decide_mode == "hint"
         quick = [self._quick(a, private) for a in abouts] if hint else []
-        self.guesses = {f"{i}.{q.name}": (decide.Guess(text_, q, d.answers[q.name]["choice"], private), d.answers[q.name]["p"])
-                        for i, ((text_, questions), d) in enumerate(zip(abouts, quick, strict=False), 1) if d for q in questions}
-        if self.guesses:
-            text += "\n\n" + decide.show(self.guesses, self.lessons)
+        guesses = {f"{i}.{q.name}": (q, d.answers[q.name]["choice"], d.answers[q.name]["p"])
+                   for i, ((_, questions), d) in enumerate(zip(abouts, quick, strict=False), 1) if d for q in questions}
+        if guesses:
+            text += "\n\n" + decide.show(guesses, self.lessons)
         self._run(text, effort=effort, outside=outside)
         if not hint:
             quick = [self._quick(a, private) for a in abouts]
-        for q in quick:
+        for (about, questions), q in zip(abouts, quick, strict=True):
             if q:
                 self._note(kind, q, hint)
+                self._keep(about, questions, q, private, outside)
+        if plan and quick and quick[0]:
+            (about, questions), q = abouts[0], quick[0]
+            self.lessons.remember(*plan, questions[0], about, q.answers[questions[0].name]["choice"], private)
+            self.lessons.save()
 
-    def _grade(self, grades: list[dict]) -> str:
-        """The AI's grades of the guesses it was shown: what the small model learns from."""
-        if not self.guesses:
-            return "There are no guesses to grade."
-        said = decide.grade(self.guesses, grades, self.lessons)
-        if said.startswith("Noted"):
-            self.guesses = {}
-        return said
+    def _keep(self, about: str, questions: list, quick: decide.Decisions, private: bool, outside: bool) -> None:
+        """Hand the guesses to the core, where the human can see them and say which were wrong."""
+        try:
+            for q in questions:
+                a = quick.answers[q.name]
+                self.core.request("decision_note", kind=q.sort, ask=q.ask, about=q.about or about, options=list(q.options),
+                                  guess=a["choice"], p=a["p"], private=private, outside=private or outside)
+        except Exception as e:  # noqa: BLE001 - only the list of guesses is shorter for it
+            print(f"linuxai mind: couldn't keep a quick decision ({e})", flush=True)
 
     def _note(self, kind: str, quick: decide.Decisions, shown: bool) -> None:
         """What was guessed and what the AI then did, side by side: the guesses' track record. Neither text is kept."""
@@ -367,7 +385,7 @@ class Mind:
                        f"only if the brief isn't enough to decide safely. Write steps that would also fit the next time "
                        f"this exact situation happens (use the event's values, e.g. {{$event.data...}}): if they work, the "
                        f"core reuses them without asking you.",
-                       effort="medium", private=not habit.startswith(OWN_SITUATIONS))
+                       effort="medium", private=not habit.startswith(OWN_SITUATIONS), plan=(plan_id, habit))
 
     # ---- work the human asked for -------------------------------------------------------------------
     def plan_task(self, d: dict) -> None:
