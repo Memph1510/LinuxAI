@@ -18,7 +18,10 @@ All of this is the Rust core, except step 3: filling in the form is the one step
    does whether the sender's domain was **authenticated** (DMARC, or DKIM aligned with the From domain), taken
    only from the header your own mail server added. A model never decides any of this.
 2. **Code cleans the body.** It removes scripts, styles, **hidden text** (a common way to smuggle instructions),
-   invisible characters and markup. PDFs and text attachments (rate confirmations) are turned into text.
+   invisible characters and markup. PDFs (scanned ones too), Word, Excel,
+   PowerPoint, OpenDocument and text attachments are turned into text. The document reader (docs/FILES.md) runs apart
+   for this: it gets the file and none of the mail service's settings, passwords or keys, and one email's documents
+   have four minutes together before it's stopped.
    Truncation is flagged, never silent.
 3. **An extractor with no tools fills a fixed form**: category, a short neutral summary, loads (origin,
    destination, dates, equipment, weight, rate in cents, miles, reference), money (in cents, with direction),

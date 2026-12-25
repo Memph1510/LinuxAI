@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, ui
+from . import __version__, files, ui
 from .config import Config
 from .memory import Memory
 from .tools import Toolbox, time_ago
@@ -517,6 +517,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     p.add_argument("intent", nargs="*", help="do this one thing and exit (omit for the interactive shell)")
     args = p.parse_args(argv)
+    if len(args.intent) == 2 and args.intent[0] == "document" and "." + args.intent[1].lower() in files.DOCUMENTS:
+        sys.exit(files.read_stdin(args.intent[1]))  # before any settings or keys are read
 
     config = Config()
     for k in ("mode", "model", "effort"):

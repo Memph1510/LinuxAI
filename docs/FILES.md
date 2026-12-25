@@ -10,13 +10,23 @@ saying what it is, and exports to Office formats only when something goes to som
 
 | Kind | How it comes out |
 |---|---|
-| Word (`.docx`), OpenDocument text (`.odt`) | Paragraphs; headings as `#`, list items as `-`, tables as tab-separated rows |
-| Excel (`.xlsx`), OpenDocument sheets (`.ods`) | Each sheet as `## Sheet: name` and CSV rows |
+| Word (`.docx`), OpenDocument text (`.odt`) | Paragraphs; headings as `#`, tables as tab-separated rows, lists with the numbers Word shows (`2.1`, `(b)`) or `-` |
+| Excel (`.xlsx`), OpenDocument sheets (`.ods`) | Each sheet as `## Sheet: name` and CSV rows; dates and times as `2026-12-28 08:00`, not Excel's day count |
 | PowerPoint (`.pptx`), OpenDocument slides (`.odp`) | Each slide in order, with its speaker notes |
-| PDF | Its text, laid out, from poppler's `pdftotext` (in the image) |
+| PDF | Its text, laid out, from poppler's `pdftotext` (in the image). A scanned page is read from its picture (below) |
 
 A document's words can come from anyone, so reading one marks the conversation as having seen outside information,
 like a web page. A part over 64 MB unpacked, or one that declares its own XML entities, is refused.
+
+**Scanned PDFs.** A page with no text, or one that's mostly a picture with only a line or two of text (a fax header), is
+drawn by poppler and read by Tesseract, on this machine. The words come marked as read from a picture, because it can
+misread a digit: check amounts and times against the original. Up to 20 scanned pages and two minutes per file; a page
+nothing was read from is named, never silently missing. `LINUXAI_OCR_LANG` picks the language (default `eng`).
+
+Text a Word file marks as hidden is left out, since the person opening it wouldn't see it. Not read: Word headers,
+footers and text boxes, old `.doc` and `.xls` files, and formulas a spreadsheet was saved without results for.
+
+The same reader reads email attachments (`cortex document <kind>`, file on stdin; docs/MAIL.md).
 
 To change an Office file in place (styles, formulas, slides), the Craft apps still do it (docs/CRAFT.md).
 

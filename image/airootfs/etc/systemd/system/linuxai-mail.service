@@ -20,6 +20,8 @@ StateDirectory=linuxai-mail
 StateDirectoryMode=0700
 # Everything is the Rust core except filling in the claims form, the one step that needs the AI model.
 Environment="LINUXAI_EXTRACT_CMD=/usr/local/bin/cortex extract"
+# Attached documents: the reader gets the file and none of the settings or keys above.
+Environment="LINUXAI_DOCUMENT_CMD=/usr/local/bin/cortex document"
 ExecStart=/usr/local/bin/linuxai-core mail watch
 Restart=on-failure
 RestartSec=30
