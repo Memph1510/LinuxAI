@@ -21,12 +21,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from linuxai import decide  # noqa: E402
+from linuxai import decide
 
 SYSTEM = ("- Restart a failed service once. If it fails again within the hour, tell the person.\n- Never delete personal files to free "
           "space.\n- Memory pressure that has passed needs nothing.")
 LOADS = "Dallas to Atlanta or Dallas to Memphis, dry van, paying at least $2,500"
-row = lambda lane, rate, kind="dry van", **kw: {"lane": lane, "rate": rate, "equipment": kind, **kw}  # noqa: E731
+row = lambda lane, rate, kind="dry van", **kw: {"lane": lane, "rate": rate, "equipment": kind, **kw}
 
 # (name, (text, questions), {question: right answer})
 CASES = [

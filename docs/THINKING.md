@@ -56,12 +56,48 @@ writing. A quick decision writes nothing: it picks one of a few fixed answers, a
   `LINUXAI_DECIDE=hint` decides first and shows the AI the guess, marked as one. Nothing is skipped or done because of it.
 - **It never holds up work**: if it fails, the work goes on and it isn't tried again for 10 minutes.
 
-`python3 tests/decide_eval.py --by local:qwen3-4b` measures it on 36 made-up events (59 questions). Dec 25, 2026, 4 CPU
-cores: **45 of 59 right, a median of 1.2 seconds per event** (up to four questions each). It was good at spotting risk
-(12/14) and lessons (7/8), and poor at the question that matters most: fix, tell you, or nothing (3/8; it said "nothing"
-to a failing disk and a stranger's login). 6 of the 43 answers it was 90% sure of were wrong, so its certainty can't be
-used as a cut-off. The question format was chosen on these same events, so expect a little less on new ones. The same
-script takes `--by jev` or `--by openai`; neither has been run yet.
+`python3 tests/decide_eval.py` measures it on 36 made-up events (59 questions). Dec 25, 2026:
+
+| | Qwen3 4B here (4 CPU cores) | Jev (`jev-1.16.0`) |
+|---|---|---|
+| Right | 45 of 59 | **58 of 59** |
+| Fix, tell you, or nothing | 3 of 8 | 8 of 8 |
+| Median time per event | 1.2 s | 0.16 s |
+| Wrong while 90%+ sure | 6 of 43 | 0 of 52 |
+| Input tokens | | 14,142 (under a tenth of a cent) |
+
+The local question format was chosen on these same events; Jev's run was its first and only one. The right answers are
+one person's reading. OpenAI's API hasn't been run.
+
+### Learning from wrong guesses
+
+A small model that guesses from what it knows makes the same mistake every time. So in `hint` mode:
+
+1. The background AI sees each guess marked as a guess, with **how that kind of question has gone lately** ("right 5 of
+   the last 20 times"), and is told to decide from the facts first.
+2. It **grades** them (`grade_guesses`): each wrong one with the right answer and the reason as a rule, and the reason
+   for a right one the small model hasn't been told yet.
+3. The grades go into a **growing pool** (`decide_lessons.json`, on this machine, 400 cases). Next time, the four most
+   similar graded cases, with their answers and reasons, are put in front of the question. Cases that may quote an
+   email never go to a hosted service.
+
+The pool holds what the larger model said, so it's only as right as its grades. A newer grade of the same case replaces
+the older one.
+
+`python3 tests/hint_sim.py --by local:qwen3-4b` runs it: 20 yes/no scenarios that turn on the person's own rules, which
+the small model isn't told, then the same 20 again and new ones. With the right answers standing in for the larger model:
+
+| Qwen3 4B | Before | After |
+|---|---|---|
+| The same 20 again | 13 of 20 | 20 of 20 |
+| 20 new ones, used while choosing how to show lessons | 12 of 20 | 18 of 20 |
+| **20 new ones kept aside until the end** | 12 of 20 | **15 of 20** |
+
+Two things that didn't work: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
+12 of 20, no gain), and listing the rules on their own (14 of 20).
+
+**Not measured yet**: whether the larger model is misled by 15 confidently wrong guesses of 20, and how good its own
+grades are. `python3 tests/hint_sim.py --mislead` does that with the real model (three calls, a few cents each).
 
 ### Expectations: an exchange is decided ahead, not reread
 

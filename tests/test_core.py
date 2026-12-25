@@ -1469,6 +1469,90 @@ def test_quick_decisions_only_advise_and_keep_private_things_here(tmp_path, monk
     assert len(asked) == 2
 
 
+def test_the_small_model_learns_from_the_larger_ones_grades(tmp_path, monkeypatch):
+    """15 of 20 guesses confidently wrong: the AI sees them as guesses with their track record, grades them, and the
+    next similar case comes with what was learned."""
+    from linuxai import decide
+    from linuxai.mind import Mind
+    from linuxai.tools import GRADE_TOOL, Toolbox
+    cfg, memory = Config(home=tmp_path / "h"), None
+    turns, asked, replies = [], [], []
+    toolbox = Toolbox(cfg, memory, mind=True)
+    assert "grade_guesses" not in {t["name"] for t in toolbox.tools()}
+
+    class FakeAgent:
+        config = NS(effort="high")
+        messages = []
+
+        def reset(self):
+            pass
+
+        def turn(self, text):
+            turns.append(text)
+            replies.append([toolbox.execute("grade_guesses", {"grades": g})[0] for g in self.grades])
+
+    class FakeCore:
+        def request(self, op, **kw):
+            return {"ok": True}
+    agent = FakeAgent()
+    agent.toolbox = toolbox
+    monkeypatch.setenv("LINUXAI_DECIDE", "hint")
+
+    def fake(uses, text, questions, timeout=0):
+        asked.append(questions)
+        return decide.Decisions(uses, {q.name: {"choice": "no", "p": 0.98, "all": {}} for q in questions}, 0.1)
+    monkeypatch.setattr(decide, "decide", fake)
+    mind = Mind(agent, FakeCore(), strategy="ladder", state=tmp_path / "mind.json", decider=lambda: "local:m")
+    assert GRADE_TOOL in toolbox.tools()
+    rows = lambda a, b: [{"lane": "Dallas to Atlanta", "rate": 2000 + i} for i in range(a, b)]  # noqa: E731
+    seen = lambda items: {"kind": "web.matched", "data": {"count": len(items), "note": "DAL to ATL", "items": items}}  # noqa: E731
+    fix = lambda n: [{"guess": f"1.row_{i}", "right": "yes", "why": "the lane is the one wanted"} for i in range(1, n + 1)]  # noqa: E731
+    # Grades that make no sense teach nothing, and say what's wrong; the good ones after it count.
+    agent.grades = [[{"guess": "1.row_99", "right": "yes", "why": "x"}, {"guess": "1.row_1", "right": "maybe", "why": "x"},
+                     {"guess": "1.row_2", "right": "yes", "why": " "}], fix(8), fix(8)]
+    mind.on_event(seen(rows(0, 10)))
+    assert "says it's 98% sure; no track record yet" in turns[0] and "decide each from the facts" in turns[0]
+    assert "Nothing noted" in replies[0][0] and "row_99" in replies[0][0] and "yes, no" in replies[0][0] and "say why" in replies[0][0]
+    assert replies[0][1:] == ["Noted: 8 wrong, 2 right.", "There are no guesses to grade."]
+    agent.grades = [fix(7)]
+    mind.on_event(seen(rows(10, 20)))
+    assert "right 2 of the last 10 times" in turns[1] and "- row: the lane is the one wanted: yes" in turns[1], "its record and what it was told"
+    assert replies[1] == ["Noted: 7 wrong, 3 right."] and mind.lessons.lately(decide.Question("row_1", "", kind="row")) == (5, 20)
+    taught = asked[1][0].ask
+    assert "Dallas to Atlanta" in taught and "-> yes (the lane is the one wanted)" in taught
+    # The pool outlives a restart, and an AI that doesn't grade teaches nothing.
+    agent.grades = []
+    mind = Mind(agent, FakeCore(), strategy="ladder", state=tmp_path / "mind.json", decider=lambda: "local:m")
+    n = len(mind.lessons.cases)
+    mind.on_event(seen(rows(30, 31)))
+    assert n == 20 and len(mind.lessons.cases) == 20 and "right 5 of the last 20" in turns[2]
+
+
+def test_the_pool_of_lessons(tmp_path):
+    from linuxai import decide
+    q = decide.Question("tell", "Tell them?")
+    pool = decide.Lessons(tmp_path / "l.json")
+    pool.grade(q, "The backup drive reported read errors", "no", "yes", "disk errors are told", private=False)
+    pool.grade(q, "Dana's email says the drive is late", "no", "yes", "late deliveries are told", private=True)
+    pool.grade(q, "The printer restarted itself", "no", "no", "", private=False)
+    assert pool.lately(q) == (1, 3)
+    ask = lambda local: pool.teach("A drive reported errors", [q], local)[0].ask  # noqa: E731
+    assert "disk errors are told" in ask(True) and "Dana" in ask(True) and "Dana" not in ask(False), "a hosted service never gets a private case"
+    assert pool.teach("Zebra", [q], True) == [q] and pool.teach("drive", [decide.Question("other", "?")], True)[0].ask == "?"
+    # Graded again: the newest answer holds, once; answered well thanks to the lesson, its reason stays.
+    pool.grade(q, "The backup drive reported read errors", "yes", "yes", "", private=False)
+    assert len(pool.cases) == 3 and pool.cases[-1]["why"] == "disk errors are told"
+    pool.grade(q, "The backup drive reported read errors", "yes", "no", "that drive was retired", private=False)
+    assert len(pool.cases) == 3 and pool.cases[-1]["right"] == "no" and "disk errors" not in json.dumps(pool.cases)
+    pool.save()
+    assert decide.Lessons(tmp_path / "l.json").cases == pool.cases
+    pool.KEEP = 2
+    pool.grade(q, "one more", "no", "yes", "because", private=False)
+    assert [c["why"] for c in pool.cases] == ["that drive was retired", "because"] or len(pool.cases) == 2 and all(c["why"] for c in pool.cases)
+    (tmp_path / "l.json").write_text("{broken")
+    assert decide.Lessons(tmp_path / "l.json").cases == [] and (tmp_path / "l.unreadable").exists()
+
+
 def test_the_mind_spends_thinking_by_level(env):
     """The ladder: handled situations don't wake the AI; routine things wait and go together; effort follows stakes."""
     from linuxai.mind import Mind

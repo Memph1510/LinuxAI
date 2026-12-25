@@ -98,6 +98,10 @@ class Mind:
         # "note" (the default): decide after the AI has, and only write both down. "hint": decide first, and show the AI.
         self.decide_mode = os.environ.get("LINUXAI_DECIDE", "note")
         self.decide_again_at = 0.0
+        self.lessons = decide.Lessons(Path(state).with_name("decide_lessons.json") if state else None)
+        self.guesses: dict[str, tuple[decide.Guess, float]] = {}  # shown to the AI in this turn, not graded yet
+        if decider and self.decide_mode == "hint":
+            agent.toolbox.grade_guesses = self._grade
         self.core = core
         self.strategy = strategy or os.environ.get("LINUXAI_MIND", "ladder")
         self.clock = clock
@@ -269,7 +273,8 @@ class Mind:
             uses = self.decider()
             if uses == "off" or (private and not decide.is_local(uses)):
                 return None
-            return decide.decide(uses, *about)
+            text, questions = about
+            return decide.decide(uses, text, self.lessons.teach(text, questions, decide.is_local(uses)))
         except Exception as e:  # noqa: BLE001 - it's a help, not a step the work depends on
             self.decide_again_at = self.clock() + 600
             print(f"linuxai mind: no quick decision ({e}); going without for 10 minutes", flush=True)
@@ -281,16 +286,25 @@ class Mind:
         human's business, so it's only ever read on this machine."""
         hint = self.decide_mode == "hint"
         quick = [self._quick(a, private) for a in abouts] if hint else []
-        if any(quick):
-            lines = "\n".join(f"- {q.line()}" if len(abouts) == 1 else f"- {i}: {q.line()}" for i, q in enumerate(quick, 1) if q)
-            text += (f"\n\nA small model's quick guesses, in order:\n{lines}\nThey're often wrong even when they say they're sure: "
-                     f"decide from the facts above, and use them only as pointers.")
+        self.guesses = {f"{i}.{q.name}": (decide.Guess(text_, q, d.answers[q.name]["choice"], private), d.answers[q.name]["p"])
+                        for i, ((text_, questions), d) in enumerate(zip(abouts, quick, strict=False), 1) if d for q in questions}
+        if self.guesses:
+            text += "\n\n" + decide.show(self.guesses, self.lessons)
         self._run(text, effort=effort, outside=outside)
         if not hint:
             quick = [self._quick(a, private) for a in abouts]
         for q in quick:
             if q:
                 self._note(kind, q, hint)
+
+    def _grade(self, grades: list[dict]) -> str:
+        """The AI's grades of the guesses it was shown: what the small model learns from."""
+        if not self.guesses:
+            return "There are no guesses to grade."
+        said = decide.grade(self.guesses, grades, self.lessons)
+        if said.startswith("Noted"):
+            self.guesses = {}
+        return said
 
     def _note(self, kind: str, quick: decide.Decisions, shown: bool) -> None:
         """What was guessed and what the AI then did, side by side: the guesses' track record. Neither text is kept."""
