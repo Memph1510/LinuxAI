@@ -168,7 +168,7 @@ def larger(client, model: str, cases: list, guesses: dict | None, lessons: decid
         r = client.messages.create(model=model, max_tokens=6000, tools=tools, output_config={"effort": "low"}, messages=messages)
         cost += (r.usage.input_tokens * price[0] + r.usage.output_tokens * price[1]) / 1e6
         calls = [b for b in r.content if b.type == "tool_use"]
-        TURNS.append({"stop": r.stop_reason, "out": r.usage.output_tokens, "said": "".join(b.text for b in r.content if b.type == "text"),
+        TURNS.append({"stop": r.stop_reason, "why": str(getattr(r, "stop_details", None)), "out": r.usage.output_tokens, "said": "".join(b.text for b in r.content if b.type == "text"),
                       "calls": [{"name": b.name, "input": b.input} for b in calls]})
         used.update({b.name: b.input for b in calls})
         if names <= set(used) or r.stop_reason not in ("tool_use", "end_turn"):

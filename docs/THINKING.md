@@ -73,6 +73,12 @@ one person's reading. OpenAI's API hasn't been run.
 
 A small model that guesses from what it knows makes the same mistake every time. So in `hint` mode:
 
+> **Don't turn `hint` on with Claude yet (Dec 25, 2026).** The API refused every simulated turn that showed guesses and
+> asked for grades with reasons (category `reasoning_extraction`: it "seems to violate" the terms on "duplicating model
+> outputs"). The live AI sends the same text and tool. It hasn't been tried there, but a refused turn just ends, so the
+> event could go unhandled. `note` (the default) doesn't send guesses. Whether this use is allowed is for Anthropic to
+> say, and the prompt isn't to be reworded to get past it.
+
 1. The background AI sees each guess marked as a guess, with **how that kind of question has gone lately** ("right 5 of
    the last 20 times"), and is told to decide from the facts first.
 2. It **grades** them (`grade_guesses`): each wrong one with the right answer and the reason as a rule, and the reason
@@ -98,8 +104,8 @@ Neither repeated a graded mistake on the same case. Jev's answers vary by a poin
 Two things that didn't work with Qwen3 4B: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
 12 of 20, no gain), and listing the rules on their own (14 of 20).
 
-**Not measured yet**: whether the larger model is misled by 15 confidently wrong guesses of 20, and how good its own
-grades are. `python3 tests/hint_sim.py --mislead` does that with the real model (three calls, a few cents each).
+**With the real larger model**: shown no guesses, it got 20 of 20 right. With guesses it was refused every time (above), so
+whether it's misled by 15 confidently wrong guesses of 20, and how good its grades are, is still not known.
 
 ### Expectations: an exchange is decided ahead, not reread
 
@@ -306,7 +312,7 @@ one (including a habit replaying them). Messages about no particular situation a
 |---|---|---|
 | `LINUXAI_MIND` | `ladder` | `full` restores one fresh conversation per event |
 | `LINUXAI_DECIDE_MODEL` | `off` | who makes quick decisions, unless you've chosen in the models table |
-| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first |
+| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first (Claude refuses it for now, see above) |
 | `LINUXAI_MIND_BATCH` | `600` | the most seconds routine work waits to be batched |
 | `LINUXAI_HABIT_AFTER` | `1` | fixes that held before a solution is replayed without the model |
 | `LINUXAI_FOLD_HOURS` | `24` | a repeat of a situation within this many hours of the last message about it is folded into that message |
