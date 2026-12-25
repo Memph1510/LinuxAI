@@ -13,6 +13,7 @@ Each situation goes to the cheapest level that can handle it:
 |---|---|---|---|
 | 0. **Reflexes** | Rules react to events directly: unplugged means power saving, too hot means cooling down. | none | core rules |
 | 1. **Habits** | A situation the AI has already solved, and whose solution worked, is replayed by the core. Example: "the `cups` service failed" means restart it. | none | core: habits |
+| 1½. **Quick decisions** | A small model that only picks between fixed answers looks at the event. Off unless you turn it on (below). | one that writes nothing | `linuxai/decide.py` |
 | 2. **Briefs** | The core gathers what the AI would have looked up (the playbook, similar past cases, the facts) into one message. The AI decides in one step, at medium effort, and can still investigate when the brief isn't enough. | 1 to 2 requests | `linuxai/mind.py` |
 | 3. **Batches** | What can wait (routine email, reflecting on finished work) is handled together, at most 10 minutes later, in one conversation, at low effort. | 1 request per batch | `linuxai/mind.py` |
 | 1½. **Watches** | A page the AI keeps an eye on is checked by the browser on its own; only new rows that match reach the AI, as just those rows. | none until a match | browser: `watch` |
@@ -36,6 +37,69 @@ Each situation goes to the cheapest level that can handle it:
   habit, you, or a duplicate event never cause a second conversation.
 - **Yours to manage.** `{"op":"habits"}` lists them. Only you can forget one (`habit_forget`, `source: human`).
 - **Visible.** `habit.learned`, `habit.used` and `habit.retired` are events in the journal.
+
+### Quick decisions, precisely
+
+On a plain CPU a model reads about 89 tokens a second and writes about 7 (Qwen3 4B, 4 cores), so what's slow is
+writing. A quick decision writes nothing: it picks one of a few fixed answers, and several questions share one reading.
+
+- **Who decides is your choice**, the `quick_decisions` job in the models table: `off` (the default),
+  `local:qwen3-4b`, `jev` (TypeSafe) or `openai`. The last two **send the text to that company** and need
+  `TYPESAFE_API_KEY` or `OPENAI_API_KEY` in LinuxAI's env file.
+- **What's asked**: does this situation need a fix, a word to you, or nothing; does a new row on a watched page fit;
+  is there a lesson in finished work; how big and how risky is a request.
+- **What a hosted service may see**: the machine's own situations with the system playbook, and rows from watched pages
+  with your note on what you want. Requests, finished work and every other plan may quote an email, so only a local
+  model is ever asked about those. Email reading is unchanged.
+- **It only advises.** `LINUXAI_DECIDE=note` (the default) decides after the AI has and writes both down in
+  `decisions.jsonl` beside `mind.json` (answers and the names of the tools the AI used, never the text).
+  `LINUXAI_DECIDE=hint` decides first and shows the AI the guess, marked as one. Nothing is skipped or done because of it.
+- **It never holds up work**: if it fails, the work goes on and it isn't tried again for 10 minutes.
+
+`python3 tests/decide_eval.py` measures it on 36 made-up events (59 questions). Dec 25, 2026:
+
+| | Qwen3 4B here (4 CPU cores) | Jev (`jev-1.16.0`) |
+|---|---|---|
+| Right | 45 of 59 | **58 of 59** |
+| Fix, tell you, or nothing | 3 of 8 | 8 of 8 |
+| Median time per event | 1.2 s | 0.16 s |
+| Wrong while 90%+ sure | 6 of 43 | 0 of 52 |
+| Input tokens | | 14,142 (under a tenth of a cent) |
+
+The local question format was chosen on these same events; Jev's run was its first and only one. The right answers are
+one person's reading. OpenAI's API hasn't been run.
+
+### Learning from wrong guesses
+
+A small model that guesses from what it knows makes the same mistake every time. So in `hint` mode:
+
+1. The background AI sees each guess marked as a guess, with **how that kind of question has gone lately** ("right 5 of
+   the last 20 times"), and is told to decide from the facts first.
+2. It **grades** them (`grade_guesses`): each wrong one with the right answer and the reason as a rule, and the reason
+   for a right one the small model hasn't been told yet.
+3. The grades go into a **growing pool** (`decide_lessons.json`, on this machine, 400 cases). Next time, the four most
+   similar graded cases, with their answers and reasons, are put in front of the question. Cases that may quote an
+   email never go to a hosted service.
+
+The pool holds what the larger model said, so it's only as right as its grades. A newer grade of the same case replaces
+the older one.
+
+`python3 tests/hint_sim.py --by local:qwen3-4b` runs it: 20 yes/no scenarios that turn on the person's own rules, which
+the small model isn't told, then the same 20 again and new ones. With the right answers standing in for the larger model:
+
+| Right, before and after | Qwen3 4B | Jev |
+|---|---|---|
+| The same 20 again | 13 to 20 | 13 to 20 (15 to 20 in a second run) |
+| 20 new ones, used while choosing how to show lessons | 12 to 18 | 14 to 20 |
+| **20 new ones kept aside until the end** | **12 to 15** | **14 to 19** |
+
+Neither repeated a graded mistake on the same case. Jev's answers vary by a point or two between runs.
+
+Two things that didn't work with Qwen3 4B: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
+12 of 20, no gain), and listing the rules on their own (14 of 20).
+
+**Not measured yet**: whether the larger model is misled by 15 confidently wrong guesses of 20, and how good its own
+grades are. `python3 tests/hint_sim.py --mislead` does that with the real model (three calls, a few cents each).
 
 ### Expectations: an exchange is decided ahead, not reread
 
@@ -241,6 +305,8 @@ one (including a habit replaying them). Messages about no particular situation a
 | Setting | Default | |
 |---|---|---|
 | `LINUXAI_MIND` | `ladder` | `full` restores one fresh conversation per event |
+| `LINUXAI_DECIDE_MODEL` | `off` | who makes quick decisions, unless you've chosen in the models table |
+| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first |
 | `LINUXAI_MIND_BATCH` | `600` | the most seconds routine work waits to be batched |
 | `LINUXAI_HABIT_AFTER` | `1` | fixes that held before a solution is replayed without the model |
 | `LINUXAI_FOLD_HOURS` | `24` | a repeat of a situation within this many hours of the last message about it is folded into that message |
@@ -250,8 +316,9 @@ one (including a habit replaying them). Messages about no particular situation a
 
 ## Next
 
-- **Local small model for triage** (level 1.5): classifying mail and events on the machine, no API, before
-  anything reaches Claude. Measurable with this benchmark once added.
+- **Quick decisions that save work**: once `decisions.jsonl` shows a question is answered reliably, let it skip or
+  shorten the large model's turn for that question alone. Also: reading documents by picking (code finds the amounts,
+  the decision says which one is the rate) instead of writing out a form.
 - **Restarts that work**: give the VM benchmark a service that fails once and then starts, so a restart is the
   right call and can be counted; and count "diagnosed, didn't restart" separately.
 - **The full `--real` run** (all three strategies) if the owner wants the before/after measured.
