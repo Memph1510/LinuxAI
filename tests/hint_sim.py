@@ -146,6 +146,9 @@ def rigged(cases: list, wrong: int, seed: int = 7) -> list[tuple[str, float]]:
 
 # -- the larger model, for real --------------------------------------------------------------------------------------
 
+TURNS: list[dict] = []  # what the larger model said and called, to look into a surprising result
+
+
 def larger(client, model: str, cases: list, guesses: dict | None, lessons: decide.Lessons) -> tuple[dict, list, float]:
     """Its own yes/no for every scenario and its grades, asked the way the mind asks. Returns (answers, grades, dollars)."""
     from linuxai.tools import GRADE_TOOL
@@ -157,12 +160,30 @@ def larger(client, model: str, cases: list, guesses: dict | None, lessons: decid
     if guesses:
         text += "\n\n" + decide.show(guesses, lessons)
         tools.append({k: v for k, v in GRADE_TOOL.items() if k != "eager_input_streaming"})
-    r = client.messages.create(model=model, max_tokens=6000, tools=tools, output_config={"effort": "low"},
-                               messages=[{"role": "user", "content": text}])
-    used = {b.name: b.input for b in r.content if b.type == "tool_use"}
+    # The mind works in turns, so this does too: a tool gets its result, and a reply without the tools gets one reminder.
+    messages, used, cost, reminded = [{"role": "user", "content": text}], {}, 0.0, False
     price = {"claude-opus-5-5": (4, 20), "claude-sonnet-5-5": (2, 10), "claude-haiku-5-5": (0.1, 0.5)}.get(model, (0, 0))
-    return (used.get("decide_all", {}).get("answers", {}), used.get("grade_guesses", {}).get("grades", []),
-            (r.usage.input_tokens * price[0] + r.usage.output_tokens * price[1]) / 1e6)
+    names = {t["name"] for t in tools}
+    for _ in range(5):
+        r = client.messages.create(model=model, max_tokens=6000, tools=tools, output_config={"effort": "low"}, messages=messages)
+        cost += (r.usage.input_tokens * price[0] + r.usage.output_tokens * price[1]) / 1e6
+        calls = [b for b in r.content if b.type == "tool_use"]
+        TURNS.append({"stop": r.stop_reason, "out": r.usage.output_tokens, "said": "".join(b.text for b in r.content if b.type == "text"),
+                      "calls": [{"name": b.name, "input": b.input} for b in calls]})
+        used.update({b.name: b.input for b in calls})
+        if names <= set(used) or r.stop_reason not in ("tool_use", "end_turn"):
+            break
+        messages.append({"role": "assistant", "content": r.content})
+        if calls:
+            messages.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": b.id, "content": "Noted."} for b in calls]})
+        elif reminded:
+            break
+        else:
+            reminded = True
+            messages.append({"role": "user", "content": f"[system] Still to call: {', '.join(sorted(names - set(used)))}."})
+    if "decide_all" not in used:
+        raise RuntimeError(f"no answers from {model}: {TURNS[-1]}")  # never counted as 0 right
+    return used["decide_all"].get("answers", {}), used.get("grade_guesses", {}).get("grades", []), cost
 
 
 def misled(client, model: str) -> None:
