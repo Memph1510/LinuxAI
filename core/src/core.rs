@@ -609,6 +609,9 @@ impl Core {
             // What a local model could be taught from (linuxai-core export-training): the human's, not the AI's to take.
             "training_data" if req["_peer_ai"] == true => json!({"ok": false, "error": "the training data is the human's to export"}),
             "training_data" => crate::training::gather(&self.mem),
+            // A human review of an exported reading (docs/LOCAL_MODEL.md): recorded with who sent it; never the AI's.
+            "training_review" if req["_peer_ai"] == true => json!({"ok": false, "error": "reviews of training data are the human's"}),
+            "training_review" => crate::curation::record_review(&self.mem, req),
             // Filing an email on the server (junk, a folder, a label, read, flagged): housekeeping anyone may do, the AI
             // included, without asking (Dec 21, item 12). It sends nothing and acts on nothing the email says. The
             // trash is the one move that waits for the human: the `delete_email` verb, in a plan.

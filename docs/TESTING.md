@@ -28,6 +28,33 @@ In the owner's cloud environment the key is stored as `LINUXAI_ANTHROPIC_API_KEY
 doesn't pick it up. Pass it to a command explicitly, without printing it:
 `ANTHROPIC_API_KEY="$LINUXAI_ANTHROPIC_API_KEY" python3 tests/uat.py`.
 
+## Local model, before any fine-tuning (2026-12-08)
+
+Stock Qwen3 4B (the pinned `qwen3-4b`, Q4_K_M, sha256 7485fe6f…), llama.cpp server in Docker, 4 CPU threads of an
+Intel Xeon @ 2.10GHz, context 8192, through the production reader (`local:` in linuxai/mail.py), on the 10 frozen
+fictional freight emails (`tests/local_model_eval.py`). Two runs gave identical readings (temperature 0).
+
+| | Critical fields | Critical errors | False certainty | Correct abstentions |
+|---|---|---|---|---|
+| The model alone | 16/16 | 0 | 5 | 4/9 |
+| With the checks as they were (`mail check` at `3e4d2cf`) | 16/16 | 0 | 5 | 4/9 |
+| With zero-to-empty and the time-zone check (this change) | 16/16 | 0 | 0 | 9/9 |
+
+- It read every stated value right, including the counteroffer replacing an older quote, the base rate apart from
+  the bonus, and the rate confirmation's $2,450 apart from the $2,600 agreed by phone. It didn't claim the tracking
+  was accepted or the rate confirmation signed.
+- The false certainty was 0 for weight and per-mile rate the email didn't state, and "-06:00" (the sender's Date
+  header) on times stated with no zone. The old checks changed nothing; the two new checks fixed all five, and kept
+  the zone where the email said "CST".
+- **Not scored, still wrong after the checks**: two invented dates (a pickup set to the email's own send time where
+  no pickup date is stated; a pickup at 07:30 where the email says 09:00), and two doubtful categories (a reply about
+  tracking as a load offer; a phone-agreement note as a rate confirmation). The frozen cases don't cover these;
+  they need a second frozen set and, likely, a check that an as-written time really is in the email.
+- **Latency** (clean run, nothing else on the machine): median 102 s per email, 90th percentile 133 s (21–133 s).
+  A first run slowed by builds on the same machine: median 115 s. **Memory**: the server's peak resident set was
+  6.1 GB (the 2.5 GB model file mapped, an 8192-token context and llama.cpp's prompt cache; not tuned).
+- Synthetic cases, a small set: a result about these ten emails, not about real mail.
+
 ## After the second independent review (2026-11-30)
 
 - **Core:** 133 passed, as root, as an unprivileged user (as CI runs), and under `TZ=America/Los_Angeles`.
