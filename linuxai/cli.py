@@ -85,6 +85,13 @@ def use_models(config: Config, core, job: str) -> None:
         config.effort = jobs["thinking_effort"]["uses"]
 
 
+def decider(core):
+    """Who makes the mind's quick decisions, looked up each time so a change needs no restart ("off": nobody)."""
+    def uses() -> str:
+        return next((j["uses"] for j in core.request("models")["jobs"] if j["job"] == "quick_decisions"), "off")
+    return uses
+
+
 def connect_core():
     from .core_client import Core
 
@@ -356,7 +363,7 @@ def mind(config: Config) -> None:
 
     state = Path(os.environ.get("LINUXAI_MIND_STATE") or
                  Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "linuxai" / "mind.json")
-    mind_ = Mind(agent, core, state=state)
+    mind_ = Mind(agent, core, state=state, decider=decider(core))
     lock = threading.Lock()
 
     def tick_now_and_then() -> None:  # what's batched gets handled even when nothing new arrives

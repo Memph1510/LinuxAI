@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -1349,6 +1350,123 @@ def test_usage_summary_reads_the_ledger(env, capsys):
     print_usage(cfg)
     out = capsys.readouterr().out
     assert "mind" in out and "9,000" in out and "90%" in out, out
+
+
+Q = [("size", {"small": "one step", "big": ""}), ("risky", {})]
+
+
+def test_quick_decisions_ask_each_service_in_its_own_words(monkeypatch):
+    from linuxai import decide
+    qs = [decide.Question(n, f"{n}?", o) for n, o in Q]
+    sent = []
+
+    def post(url, body, timeout, key=None, direct=False):
+        sent.append((url, body, key, direct))
+        if "typesafe" in url:
+            return {"answers": {"size": {"type": "choice", "choice": "big", "confidence": 0.6, "probabilities": {"small": 0.2, "big": 0.8}},
+                                "risky": {"type": "noul", "noul": 0.1}}, "usage": {"input_tokens": 40}}
+        if "openai" in url:
+            return {"answers": [{"type": "predicate", "name": "risky", "probability": 0.1},
+                                {"type": "choice", "name": "size", "choice": "big", "confidence": 0.6,
+                                 "probabilities": [{"value": "small", "probability": 0.2}, {"value": "big", "probability": 0.8}]}]}
+        ask = body["messages"][1]["content"]
+        # Leans to the first letter, and to the word "no".
+        top = {"A": 0.7, "B": 0.3} if "A: " in ask else {"yes": 0.1, "no": 0.9}
+        return {"choices": [{"message": {"content": "A"}, "logprobs": {"content": [{"top_logprobs": [
+            {"token": t, "logprob": math.log(p)} for t, p in top.items()] + [{"token": "Z", "logprob": 0.0}]}]}}], "usage": {"prompt_tokens": 9}}
+    monkeypatch.setattr(decide, "_post", post)
+    with pytest.raises(RuntimeError, match="TYPESAFE_API_KEY"):
+        decide.decide("jev", "text", qs)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "k1")
+    monkeypatch.setenv("OPENAI_API_KEY", "k2")
+    for by, model, key in (("jev", decide.JEV_MODEL, "k1"), ("openai:other", "other", "k2")):
+        d = decide.decide(by, "text", qs)
+        assert (d.answers["size"]["choice"], d.answers["size"]["p"], d.answers["risky"]["choice"], d.answers["risky"]["p"]) == ("big", 0.8, "no", 0.9)
+        assert sent[-1][1]["model"] == model and sent[-1][2] == key and d.by == by
+    assert sent[0][1]["questions"] == {"size": {"type": "choice", "instructions": "size?", "criteria": {"small": "one step", "big": ""}},
+                                       "risky": {"type": "noul", "instructions": "risky?"}}
+    assert sent[1][1]["questions"][0]["choices"] == [{"value": "small", "description": "one step"}, {"value": "big"}]
+    sent.clear()
+    d = decide.decide("local:m", "text", qs)
+    assert d.answers["size"]["p"] == 0.5, "an answer that only follows the order of the list comes out unsure"
+    assert d.answers["risky"]["choice"] == "no" and d.tokens == 27
+    assert all(u.startswith("http://127.0.0.1:") and k is None and direct for u, _, k, direct in sent)
+    monkeypatch.setenv("LINUXAI_LOCAL_MODEL_URL", "http://203.0.113.5:8080")
+    with pytest.raises(RuntimeError, match="this machine"):
+        decide.decide("local:m", "text", qs)
+    for bad in ("off", "claude", ""):
+        with pytest.raises(ValueError):
+            decide.decide(bad, "text", qs)
+    monkeypatch.setattr(decide, "_post", lambda *a, **k: {"answers": {"size": {"type": "choice", "choice": "huge", "probabilities": {"huge": 1.0}}}})
+    with pytest.raises(RuntimeError, match="no usable answer"):
+        decide.decide("jev", "text", qs)  # an answer that wasn't offered, or a missing one, is no answer
+
+
+def test_quick_decisions_only_advise_and_keep_private_things_here(tmp_path, monkeypatch):
+    from linuxai import decide
+    from linuxai.mind import Mind
+    turns, asked = [], []
+
+    class FakeAgent:
+        config = NS(effort="high")
+        toolbox = NS(outside_seen=False)
+        messages = []
+
+        def reset(self):
+            self.messages = []
+
+        def turn(self, text):
+            turns.append(text)
+            self.messages = [{"role": "user", "content": text},
+                             {"role": "assistant", "content": [NS(type="text", text="ok"), NS(type="tool_use", name="tell_human")]}]
+
+    class FakeCore:
+        def request(self, op, **kw):
+            return {"plan": {"status": "needs_thought"}} if op == "plan" else {"ok": True}
+
+    def fake(uses, text, questions, timeout=0):
+        asked.append((uses, text, len(turns)))
+        return decide.Decisions(uses, {q.name: {"choice": "no", "p": 0.97, "all": {}} for q in questions}, 0.5, 80)
+    monkeypatch.setattr(decide, "decide", fake)
+    now, uses = {"t": 0.0}, {"v": "jev"}
+    make = lambda: Mind(FakeAgent(), FakeCore(), strategy="ladder", clock=lambda: now["t"], state=tmp_path / "mind.json",  # noqa: E731
+                        decider=lambda: uses["v"], batch_secs=0)
+    row = {"kind": "web.matched", "data": {"count": 1, "note": "DAL to ATL", "items": [{"ref": "L-92"}]}}
+    own = {"kind": "plan.needs_thought", "data": {"plan_id": "p", "plan": "x", "wait": {"note": "cups failed", "habit": "service.failed:cups"}}}
+    other = {"kind": "plan.needs_thought", "data": {"plan_id": "p", "plan": "x", "wait": {"note": "Dana wrote: $2,800"}}}
+    task = {"kind": "task.needs_plan", "data": {"task": "t1", "title": "answer Dana", "context": {}}}
+    done = {"kind": "task.done", "data": {"task": "t1", "title": "answered Dana"}}
+    mind = make()
+    for ev in (row, own, other, task, done):
+        mind.on_event(ev)
+    assert len(turns) == 5 and [a[2] for a in asked] == [1, 2], "the AI went first, on everything; a hosted service saw only the two"
+    assert not any("Dana" in a[1] for a in asked) and not any("quick guess" in t for t in turns)
+    log = [json.loads(x) for x in (tmp_path / "decisions.jsonl").read_text().splitlines()]
+    assert [r["kind"] for r in log] == ["watch", "situation"] and log[0]["answers"] == {"row_1": ["no", 0.97]} and log[0]["ai_used"] == ["tell_human"]
+    assert "L-92" not in (tmp_path / "decisions.jsonl").read_text()
+    # A local model may be asked about all of it. As a hint, it goes first, and the AI still gets everything.
+    uses["v"] = "local:m"
+    monkeypatch.setenv("LINUXAI_DECIDE", "hint")
+    turns.clear()
+    asked.clear()
+    mind = make()
+    for ev in (row, other, task, done):
+        mind.on_event(ev)
+    assert len(asked) == 4 and asked[0][2] == 0 and all("quick guess" in t and "often wrong" in t for t in turns) and "L-92" in turns[0]
+    # One that fails is left alone for a while, and the work goes on.
+    monkeypatch.setattr(decide, "decide", lambda *a, **k: asked.append(a) or 1 / 0)
+    turns.clear()
+    asked.clear()
+    mind.on_event(row)
+    mind.on_event(row)
+    assert len(turns) == 2 and len(asked) == 1 and not mind.redo and "quick guess" not in turns[0]
+    now["t"] = 601
+    mind.on_event(row)
+    assert len(asked) == 2
+    uses["v"] = "off"
+    now["t"] = 2000
+    mind.on_event(row)
+    assert len(asked) == 2
 
 
 def test_the_mind_spends_thinking_by_level(env):
