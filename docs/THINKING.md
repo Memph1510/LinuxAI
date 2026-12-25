@@ -87,13 +87,15 @@ the older one.
 `python3 tests/hint_sim.py --by local:qwen3-4b` runs it: 20 yes/no scenarios that turn on the person's own rules, which
 the small model isn't told, then the same 20 again and new ones. With the right answers standing in for the larger model:
 
-| Qwen3 4B | Before | After |
+| Right, before and after | Qwen3 4B | Jev |
 |---|---|---|
-| The same 20 again | 13 of 20 | 20 of 20 |
-| 20 new ones, used while choosing how to show lessons | 12 of 20 | 18 of 20 |
-| **20 new ones kept aside until the end** | 12 of 20 | **15 of 20** |
+| The same 20 again | 13 to 20 | 13 to 20 (15 to 20 in a second run) |
+| 20 new ones, used while choosing how to show lessons | 12 to 18 | 14 to 20 |
+| **20 new ones kept aside until the end** | **12 to 15** | **14 to 19** |
 
-Two things that didn't work: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
+Neither repeated a graded mistake on the same case. Jev's answers vary by a point or two between runs.
+
+Two things that didn't work with Qwen3 4B: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
 12 of 20, no gain), and listing the rules on their own (14 of 20).
 
 **Not measured yet**: whether the larger model is misled by 15 confidently wrong guesses of 20, and how good its own
