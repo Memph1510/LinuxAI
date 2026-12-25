@@ -23,10 +23,12 @@ install -Dm755 "$WORK/target/release/linuxai-core" "$PROFILE/airootfs/usr/local/
 
 # Quickshell (the always-on layer) rebuilt against the Qt this image ships. Arch's binary can lag a Qt update, and then
 # warns it "is likely to cause crashes" (boot test, 2026-11-30: built against Qt 6.12.0, Qt was 6.12.1). Built from
-# Arch's own PKGBUILD at a pinned commit (its source tarball is checked by sha256), served from a local repo listed
-# ahead of Arch's so the image installs this build.
+# Arch's own PKGBUILD at a pinned commit, served from a local repo listed ahead of Arch's so the image installs this
+# build. The source comes from git at the release's commit, not the tarball the PKGBUILD names: the project's server
+# packs that anew, and on 2026-12-25 its checksum and folder name had changed with the same files inside.
 echo "==> quickshell, against this Qt"
 QS_COMMIT=341378af3c7a59abd642842b61a2831f89220ae9   # Arch packaging, quickshell 0.3.2-1
+QS_SOURCE=4f508be500dea6e5732cc3d50382a0048b17e7b1   # quickshell v0.3.2 (signed tag)
 pacman -S --noconfirm --needed base-devel git >/dev/null
 id builder >/dev/null 2>&1 || useradd -m builder
 rm -rf "$WORK/quickshell" "$WORK/localrepo" && mkdir -p "$WORK/localrepo"
@@ -35,6 +37,8 @@ git -C "$WORK/quickshell" checkout -q "$QS_COMMIT"
 # shellcheck disable=SC1091,SC2154
 pacman -S --noconfirm --needed $(cd "$WORK/quickshell" && source PKGBUILD && printf '%s\n' "${depends[@]}" "${makedepends[@]}" | grep -v '\.so$') >/dev/null
 sed -i 's/^pkgrel=.*/&.1/' "$WORK/quickshell/PKGBUILD"   # 0.3.2-1.1: ours, newer than Arch's 0.3.2-1
+sed -i -e "s|^source=.*|source=(\"git+\$url.git#commit=$QS_SOURCE\")|" -e "s|^sha256sums=.*|sha256sums=('SKIP')|" "$WORK/quickshell/PKGBUILD"
+grep -q "^source=.*#commit=$QS_SOURCE" "$WORK/quickshell/PKGBUILD"
 chown -R builder "$WORK/quickshell"
 (cd "$WORK/quickshell" && runuser -u builder -- makepkg --noconfirm --nocheck -f >/dev/null)
 cp "$WORK"/quickshell/quickshell-*.pkg.tar.zst "$WORK/localrepo/"
