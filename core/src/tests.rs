@@ -2196,3 +2196,19 @@ fn asking_again_and_sharing_a_folder() {
     let shown = crate::decisions::show(ask(json!({"op": "decisions"}))["decisions"].as_array().unwrap());
     assert!(shown.contains("guessed: no") && shown.contains("asked again: yes (88% sure)   leaned on: watching"), "{shown}");
 }
+
+#[test]
+fn evidence_given_as_one_text_counts() {
+    // As the real model wrote it (2026-12-25): the human's words as a plain text, not a list.
+    let (c, _fake) = core();
+    let edit = |edits: Value, source: &str| c.handle(&json!({"op": "playbook_edit", "category": "system", "reason": "corrected", "edits": edits, "validation": [], "source": source}));
+    let r = edit(json!([{"op": "add", "section": "How I decide", "text": "Small disk errors needn't be mentioned"}]), "ai");
+    let id = r["changes"][0]["id"].clone();
+    let empty = edit(json!([{"op": "revise", "id": id, "text": "x", "wrong": {"why": "w", "evidence": " "}}]), "ai");
+    assert_eq!(empty["ok"], false, "{empty}");
+    let said = "always tell me about any disk error";
+    let r = edit(json!([{"op": "revise", "id": id, "text": "Always tell the human about any disk error", "evidence": said, "wrong": {"why": "they want every one", "evidence": said}}]), "ai");
+    assert_eq!(r["applied"], true, "{r}");
+    let e = c.mem.pb_entry(id.as_str().unwrap()).unwrap();
+    assert_eq!((&e["evidence"], &e["disproven"][0]["evidence"]), (&json!([said]), &json!([said])));
+}

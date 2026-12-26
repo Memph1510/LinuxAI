@@ -3,7 +3,10 @@
 
   python3 tests/folder_sim.py --keep edits.json              # the larger model, for real (ANTHROPIC_API_KEY; about 3 cents)
   python3 tests/folder_sim.py --keep edits.json --full       # one case through the whole background AI, its own prompt and tools (about 20 cents)
-  python3 tests/folder_sim.py --by local:qwen3-4b --use edits.json   # ask the small model before and after those edits
+  python3 tests/folder_sim.py --by local:qwen3-4b            # the small model before and after the edits it made on Dec 25, 2026
+  python3 tests/folder_sim.py --by jev --use edits.json      # the same after other edits (sends the made-up cases to TypeSafe)
+
+With --by, the 40 scenarios of hint_sim.py are asked too, without and with the person's rules as a folder.
 
 Three made-up corrections: a folder that's missing something, one that says the wrong thing, and one that already says it
 (the right edit is none). The questions and answers were written before any model saw them. A refusal is reported as one and
@@ -18,7 +21,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent), str(Path(__file__).resolve().parent)]
 from linuxai import decide, folders
 from linuxai.mind import folder_note
 
@@ -37,6 +40,11 @@ CASES = {
     "already there": ("watching", "# watching\n\n## What matters\n- Dry van loads only  <!-- e3a1 -->\n- At least $2.40 a mile  <!-- e3a2 -->\n"
                       "- Never New York City  <!-- e3a3 -->", FIT, LOADS, "I never deliver to New York City"),
 }
+
+
+# What the larger model wrote when it was tried (its evidence left out).
+EDITS = {"missing": {"edits": [{"op": "add", "text": "Never loads delivering to New York City"}]},
+         "wrong": {"edits": [{"op": "revise", "id": "e2a2", "text": "Always tell the human about any disk error, however small"}]}}
 
 
 def note(name: str) -> str:
@@ -104,8 +112,8 @@ def full(model: str) -> None:
     print(f"   tokens: {u}; about ${((u['input'] - u['cache_write'] - u['cache_read']) * 4 + u['cache_write'] * 8 + u['cache_read'] * 0.4 + u['output'] * 20) / 1e6:.3f} at most")
 
 
-def small(by: str, use: Path) -> None:
-    done = json.loads(use.read_text())
+def small(by: str, use: Path | None) -> None:
+    done = json.loads(use.read_text()) if use else EDITS
     for name, (folder, text, ask, cases, _) in CASES.items():
         after = apply(text, done.get(name, {}).get("edits", []))
         q = decide.Question("fits", ask)
@@ -117,6 +125,20 @@ def small(by: str, use: Path) -> None:
             print(f"   {'ok   ' if now == right else 'WRONG'} {was} -> {now}   {facts}")
 
 
+def rules(by: str) -> None:
+    import hint_sim
+    for label, cases in (("20 scenarios", hint_sim.SEEN), ("20 kept aside", hint_sim.LAST)):
+        out = []
+        for given in ({}, {"rules": hint_sim.RULES}):
+            got = [decide.decide(by, *folders.together(text, [hint_sim.question(kind)], given, decide.is_local(by))).answers[kind] for kind, text, _, _ in cases]
+            out.append([(a["choice"] == c[2], a["p"]) for a, c in zip(got, cases, strict=True)])
+        print(f"{label}: no folder {sum(ok for ok, _ in out[0])}/20, with the rules folder {sum(ok for ok, _ in out[1])}/20"
+              f"   (wrong while 90% sure: {sum(not ok and p >= 0.9 for ok, p in out[1])})", flush=True)
+        for (ok, p), c in zip(out[1], cases, strict=True):
+            if not ok:
+                print(f"   still wrong ({p:.0%}): {hint_sim.ASK[c[0]]} {c[1]}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--keep", type=Path)
@@ -125,14 +147,15 @@ def main() -> None:
     p.add_argument("--use", type=Path)
     p.add_argument("--model", default="claude-opus-5-5")
     a = p.parse_args()
-    if a.by and a.use:
+    if a.by:
         small(a.by, a.use)
+        rules(a.by)
     elif a.full:
         full(a.model)
     elif a.keep:
         real(a.model, a.keep)
     else:
-        p.error("--keep FILE, --full, or --by WHO --use FILE")
+        p.error("--keep FILE, --full, or --by WHO")
 
 
 if __name__ == "__main__":
