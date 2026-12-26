@@ -2200,7 +2200,7 @@ fn asking_again_and_sharing_a_folder() {
 #[test]
 fn evidence_given_as_one_text_counts() {
     // As the real model wrote it (2026-12-25): the human's words as a plain text, not a list.
-    let (c, _fake) = core();
+    let (c, _, dir) = core_with_playbooks();
     let edit = |edits: Value, source: &str| c.handle(&json!({"op": "playbook_edit", "category": "system", "reason": "corrected", "edits": edits, "validation": [], "source": source}));
     let r = edit(json!([{"op": "add", "section": "How I decide", "text": "Small disk errors needn't be mentioned"}]), "ai");
     let id = r["changes"][0]["id"].clone();
@@ -2211,4 +2211,5 @@ fn evidence_given_as_one_text_counts() {
     assert_eq!(r["applied"], true, "{r}");
     let e = c.mem.pb_entry(id.as_str().unwrap()).unwrap();
     assert_eq!((&e["evidence"], &e["disproven"][0]["evidence"]), (&json!([said]), &json!([said])));
+    let _ = std::fs::remove_dir_all(dir);
 }
