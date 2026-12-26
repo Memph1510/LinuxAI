@@ -156,7 +156,25 @@ AI came out the same. About $0.24 in all.
 It follows a plain rule, but not several load rules with numbers at once, whatever the folder says: those belong in code.
 With the folder after the facts, the disk edit changed nothing; right beside the question it worked, so that's where a local model gets it. On the 14 machine-situation
 answers above, that left "what does this call for" at 3 of 8 and took "is it risky" from 5 of 6 to 3 of 6. A hosted model
-gets the folder after the facts, as when Jev was measured. Jev hasn't been measured with changed folders.
+gets the folder after the facts, as when Jev was measured.
+
+**Jev with folders** (Dec 26, 2026, one run of `tests/folder_sim.py --by jev`, made-up cases, 12 seconds):
+
+| Right answers | No folder | Folder before the edit | Folder after the edit |
+|---|---|---|---|
+| Loads: a rule was missing | 3 of 5 | 3 of 5 | 5 of 5 |
+| Disk errors: the folder said the wrong thing | 4 of 4 | 2 of 4 | 4 of 4 |
+| Loads: the folder was already right | 2 of 5 | 5 of 5 | no edit |
+
+| Right answers | No folder | With the person's rules as a folder |
+|---|---|---|
+| 20 scenarios | 14 | 20 |
+| 20 kept aside | 15 | 19 |
+
+It followed the rules with numbers too. The one still wrong was given at 70%, so none was wrong while 90% sure. A wrong rule
+in a folder made right answers wrong, so a folder has to be kept right. The same five load questions without a folder scored 3 once and
+2 once: one point of difference in a single run means nothing. The rules were written for these scenarios, so real days will
+be harder.
 
 ### Expectations: an exchange is decided ahead, not reread
 
