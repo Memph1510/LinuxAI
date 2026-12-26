@@ -18,6 +18,7 @@ similar comes up, it's given those earlier cases.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -68,23 +70,27 @@ def is_local(uses: str) -> bool:
     return uses.startswith("local:")
 
 
-def decide(uses: str, text: str, questions: list[Question], timeout: float = TIMEOUT) -> Decisions:
-    """Answer every question about `text`. Raises if it can't: a missing decision is never a made-up one."""
+def decide(uses: str, text: str, questions: list[Question], timeout: float = TIMEOUT, picture: bytes = b"") -> Decisions:
+    """Answer every question about `text`, and a JPEG for a service that takes one. Raises if it can't: a missing decision is
+    never a made-up one."""
     text = text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + "\n[cut here: the rest wasn't read]"
     kind, _, model = uses.partition(":")
     backend = {"local": _local, "jev": _jev, "openai": _openai}.get(kind)
     if not backend or not questions:
         raise ValueError(f"nothing decides with {uses!r}" if questions else "no questions")
     t = time.monotonic()
-    answers, tokens = backend(model, text, questions, timeout)
+    if picture and kind == "local":
+        raise ValueError("the local model reads words, not pictures")
+    answers, tokens = backend(model, text, questions, timeout, *([picture] if picture else []))
     for q in questions:
         if not q.allows((answers.get(q.name) or {}).get("choice")):
             raise RuntimeError(f"no usable answer to {q.name!r}")
     return Decisions(uses, answers, time.monotonic() - t, tokens)
 
 
-def _post(url: str, body: dict, timeout: float, key: str | None = None, direct: bool = False) -> dict:
-    headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {key}"} if key else {})
+def _post(url: str, body: dict, timeout: float, key: str | None = None, direct: bool = False,
+          more: dict[str, str] | None = None) -> dict:
+    headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {key}"} if key else {}) | (more or {})
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if direct else []))
     try:
@@ -315,22 +321,30 @@ def _local(model: str, text: str, questions: list[Question], timeout: float) -> 
 
 # -- hosted --------------------------------------------------------------------------------------------------------
 
-def _jev(model: str, text: str, questions: list[Question], timeout: float) -> tuple[dict, int]:
+def _jev(model: str, text: str, questions: list[Question], timeout: float, picture: bytes = b"") -> tuple[dict, int]:
     asked = {q.name: {"type": "choice", "instructions": q.ask, "criteria": q.options} if q.options
              else {"type": "noul", "instructions": q.ask} for q in questions}
-    out = _post("https://api.typesafe.ai/v1/systemone", {"model": model or JEV_MODEL, "state": text, "questions": asked},
-                timeout, _key("TYPESAFE_API_KEY"))
+    body: dict[str, Any] = {"model": model or JEV_MODEL, "state": text, "questions": asked}
+    if picture:
+        ref = f"{uuid.uuid4().hex}-picture"  # not guessable, so words in the text can't pass for it
+        body |= {"state": {"text": text, "picture": ref},
+                 "assets": {ref: {"type": "image", "format": "jpg", "data_base64": base64.b64encode(picture).decode()}}}
+    # Their switch for pictures, which they don't call ready for production yet (docs.typesafe.ai/images.md, Dec 2026).
+    out = _post("https://api.typesafe.ai/v1/systemone", body, timeout, _key("TYPESAFE_API_KEY"),
+                more={"TypeSafe-Danger-Zone-Images": "true"} if picture else None)
     got = out["answers"]
     return ({n: _answer(a["probabilities"], a["choice"]) if a["type"] == "choice" else _yes_no(a["noul"]) for n, a in got.items()},
             (out.get("usage") or {}).get("input_tokens", 0))
 
 
-def _openai(model: str, text: str, questions: list[Question], timeout: float) -> tuple[dict, int]:
+def _openai(model: str, text: str, questions: list[Question], timeout: float, picture: bytes = b"") -> tuple[dict, int]:
     asked: list[dict[str, Any]] = [
         {"type": "choice", "name": q.name, "instructions": q.ask,
          "choices": [{"value": k} | ({"description": v} if v else {}) for k, v in q.options.items()]} if q.options
         else {"type": "predicate", "name": q.name, "instructions": q.ask} for q in questions]
-    out = _post("https://api.openai.com/v1/decisions", {"model": model or OPENAI_MODEL, "input": text, "questions": asked},
+    given: Any = text if not picture else [{"role": "user", "content": [{"type": "input_text", "text": text}, {
+        "type": "input_image", "image_url": "data:image/jpeg;base64," + base64.b64encode(picture).decode()}]}]
+    out = _post("https://api.openai.com/v1/decisions", {"model": model or OPENAI_MODEL, "input": given, "questions": asked},
                 timeout, _key("OPENAI_API_KEY"))
     answers = {}
     for a in out["answers"]:

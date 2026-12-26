@@ -752,7 +752,8 @@ impl Organ {
             "shot" => {
                 let s = b.session(&tab)?;
                 let r = b.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 70}), Some(&s))?;
-                Ok(json!({"ok": true, "tab": tab, "trust": "outside", "media_type": "image/jpeg", "data": r["data"]}))
+                let t = b.tabs().into_iter().find(|t| t["tab"] == tab.as_str()).unwrap_or_default();
+                Ok(json!({"ok": true, "tab": tab, "trust": "outside", "media_type": "image/jpeg", "data": r["data"], "title": t["title"], "url": t["url"]}))
             }
             "look" => {
                 // What the human is looking at: under their pointer (or the point the screen passes in), and selected.

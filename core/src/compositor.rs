@@ -228,11 +228,13 @@ impl Organ {
                 Ok(json!({"ok": true, "window": a}))
             }
             "shot" => {
+                let mut of = (Value::Null, Value::Null); // the app and title of the window it's of, if it's of one
                 // A picture of the screen, of one window, or of an area of either, for the AI to look at (grim).
                 let geom = match addr(&req["window"]).or_else(|| (req["window"].is_null() && (req["app"].is_string() || req["class"].is_string())).then(|| self.target(req).ok()).flatten()) {
                     Some(a) => {
                         let list = self.hypr.json("clients").map_err(|e| e.to_string())?;
                         let c = list.as_array().and_then(|l| l.iter().find(|c| c["address"] == a.as_str()).cloned()).ok_or("no such window")?;
+                        of = (c["class"].clone(), c["title"].clone());
                         Some((c["at"][0].as_i64().unwrap_or(0), c["at"][1].as_i64().unwrap_or(0), c["size"][0].as_i64().unwrap_or(0), c["size"][1].as_i64().unwrap_or(0)))
                     }
                     None => None,
@@ -258,7 +260,7 @@ impl Organ {
                     return Err(format!("screenshot failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
                 }
                 let (ox, oy) = geom.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-                Ok(json!({"ok": true, "media_type": "image/jpeg", "data": b64(&o.stdout), "origin": [ox, oy], "scale": scale,
+                Ok(json!({"ok": true, "media_type": "image/jpeg", "data": b64(&o.stdout), "origin": [ox, oy], "scale": scale, "app": of.0, "title": of.1,
                           "note": "positions in this picture, divided by scale, plus origin are screen positions, for point"}))
             }
             "point" => {

@@ -410,7 +410,7 @@ def serve(convo: Conversation, path: str) -> socketserver.UnixStreamServer:
 def converse(config) -> None:
     """`cortex converse`: the conversation service behind the Workspace."""
     from .agent import Agent
-    from .cli import connect_core, load_env, shared_browser, shared_screen, use_models
+    from .cli import connect_core, decider, load_env, shared_browser, shared_screen, use_models
     from .memory import Memory
     from .tools import Toolbox
 
@@ -421,6 +421,7 @@ def converse(config) -> None:
     use_models(config, core, "thinking")
     toolbox = Toolbox(config, memory, asker=convo.question, core=core, browser=shared_browser(core),
                       screen=shared_screen(core))
+    toolbox.decider = decider(core) if core else None
     agent = Agent(config, memory, toolbox)
 
     def before_turn():
