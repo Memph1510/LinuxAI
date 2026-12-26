@@ -69,37 +69,112 @@ writing. A quick decision writes nothing: it picks one of a few fixed answers, a
 The local question format was chosen on these same events; Jev's run was its first and only one. The right answers are
 one person's reading. OpenAI's API hasn't been run.
 
-### Learning from wrong guesses
+### Learning from you and from what happened
 
-A small model that guesses from what it knows makes the same mistake every time. So in `hint` mode:
+A small model that guesses from what it knows makes the same mistake every time. So there's a **growing pool** it draws
+from (`decide_lessons.json` beside `mind.json`, on this machine, 400 cases): before it guesses, the four most similar
+earlier cases are put in front of the question. What goes in, in `note` and `hint` mode alike (nothing while quick decisions are `off`):
 
-1. The background AI sees each guess marked as a guess, with **how that kind of question has gone lately** ("right 5 of
-   the last 20 times"), and is told to decide from the facts first.
-2. It **grades** them (`grade_guesses`): each wrong one with the right answer and the reason as a rule, and the reason
-   for a right one the small model hasn't been told yet.
-3. The grades go into a **growing pool** (`decide_lessons.json`, on this machine, 400 cases). Next time, the four most
-   similar graded cases, with their answers and reasons, are put in front of the question. Cases that may quote an
-   email never go to a hosted service.
+| What teaches | What's kept |
+|---|---|
+| You say what was right: `linuxai-core decisions` lists the recent guesses, `linuxai-core decisions answer 12 tell always tell me about disk trouble` answers one | the right answer, and your reason |
+| You answer a question about a situation on the machine | your words as you said them. No answer is read into them |
+| You say "always" when asked for approval in such a situation | `fix`. A plain "yes" teaches nothing: whether to ask next time wasn't said |
+| A fix worked: it checked its own result, or the situation stayed away (the same rule as habits) | `fix` |
+| A fix failed, or the situation came back too soon | that it didn't work or didn't last, with no right answer claimed |
 
-The pool holds what the larger model said, so it's only as right as its grades. A newer grade of the same case replaces
-the older one.
+- **Only you and events teach.** The core records who answered, and an answer the AI gave or passed on teaches nothing. The
+  background AI isn't asked to grade the guesses. (Until Dec 25, 2026 it graded them; Anthropic's API refused
+  every simulated turn that asked for it, category `reasoning_extraction`, and the owner chose this instead.)
+- **You outrank outcomes**: how something turned out never replaces what you said about it. Your newest answer replaces your
+  older one.
+- **What stays here**: your own words and reasons, and any case that may quote an email, only ever reach a local model. A
+  hosted service gets the machine's own situations and watched-page rows with the right answer, without your reason.
+- **What isn't learned by itself**: watched-page rows, finished work and requests have no outcome that settles the guess, so
+  those are taught only with `linuxai-core decisions answer`. So is anything you say in conversation: the AI puts that in
+  the playbooks, not here.
 
-`python3 tests/hint_sim.py --by local:qwen3-4b` runs it: 20 yes/no scenarios that turn on the person's own rules, which
-the small model isn't told, then the same 20 again and new ones. With the right answers standing in for the larger model:
+> **`hint` hasn't been tried with Claude since the grading was taken out (Dec 25, 2026).** It now shows the guesses and
+> their track record and asks nothing back. If a turn is refused anyway, it just ends and the event could go
+> unhandled, so stay on `note` (the default, which sends no guesses) until it's been tried.
 
-| Right, before and after | Qwen3 4B | Jev |
+`python3 tests/hint_sim.py --by local:qwen3-4b --last` runs it: 20 yes/no scenarios that turn on the person's own rules,
+which the small model isn't told; the person says what was right; then the same 20 again and 20 new ones that weren't
+used while choosing how lessons are shown. Made-up cases, Dec 25, 2026:
+
+| Right, before and after | The same 20 again | 20 new ones |
 |---|---|---|
-| The same 20 again | 13 to 20 | 13 to 20 (15 to 20 in a second run) |
-| 20 new ones, used while choosing how to show lessons | 12 to 18 | 14 to 20 |
-| **20 new ones kept aside until the end** | **12 to 15** | **14 to 19** |
+| Qwen3 4B, right answers with reasons | 13 to 20 | 12 to 15 |
+| Qwen3 4B, only the person's words (`--words`) | 13 to 17 | 12 to 15 |
+| Jev, right answers **with reasons** | 13 to 20 | 14 to 19 |
 
-Neither repeated a graded mistake on the same case. Jev's answers vary by a point or two between runs.
+Jev was measured before reasons were kept on this machine; without them it hasn't been measured, and may learn less. All of this is with
+20 lessons at once. Yours come one at a time, so the pool starts out empty and grows slowly.
 
 Two things that didn't work with Qwen3 4B: teaching only from mistakes (told only why it was wrong, it swung to the other answer:
-12 of 20, no gain), and listing the rules on their own (14 of 20).
+12 of 20, no gain), and listing the rules on their own (14 of 20). So it's worth answering a right guess now and then, too.
 
-**Not measured yet**: whether the larger model is misled by 15 confidently wrong guesses of 20, and how good its own
-grades are. `python3 tests/hint_sim.py --mislead` does that with the real model (three calls, a few cents each).
+**The larger model** got 20 of 20 right when shown no guesses. Whether 15 confidently wrong guesses of 20 mislead it isn't
+known (`--mislead`).
+
+### Folders, and asking again
+
+The small model itself never changes. What changes is what it's given, and all of that is known: the facts, similar
+earlier cases, and the **folders** for that kind of question. The folders are the playbooks, so you can open and edit them.
+
+| Question about | Folders |
+|---|---|
+| A situation on the machine | its category, usually `system` |
+| A new row on a watched page | `watching` |
+| Something you asked for | `requests`, and the task's category |
+| Finished work | `finished` |
+
+- **Every guess keeps what it came from**: which folders, in which version (`decide_asked.json`, the latest 200).
+- **When a folder changes**, by the AI's edit or yours by hand (noticed the next time it's read), the questions it's for are asked
+  again: those with a known right answer first, right ones included, 40 at most, 5 seconds at a time. The lesson about that
+  very case is left out, so it shows what the folder does. `linuxai-core decisions` shows the new answers, and you're told
+  if a change made earlier right answers wrong.
+- **When you correct a guess**, it's asked again at once: with your lesson, and without each folder, to see what the wrong
+  answer rested on ("leaned on: watching", or "same answer without any folder", which means the folder isn't what drives it).
+- **Then the AI looks at the folder** and makes one small edit if it's missing what you said (`LINUXAI_DECIDE_FIX=off`
+  stops this). Playbook rules hold: a change to a point you wrote waits for your OK. If the model declines, it isn't asked again until a restart.
+- **The AI can ask the small model itself** (`ask_small`): the same question with other folders or one fact changed.
+- **What a hosted service may read**: only folders you share, `linuxai-core decisions share watching` (`unshare` takes it
+  back). `system` is shared from the start, as before. In work that may quote an email the AI can't ask a hosted one at all.
+
+**Tried with the real larger model** (Dec 25, 2026, `tests/folder_sim.py`, three made-up corrections): not refused. It added the
+missing rule, corrected the wrong one, and left alone the folder that already said it. One case through the whole background
+AI came out the same. About $0.24 in all.
+
+**What the edits did for Qwen3 4B** (right answers, folder before and after the edit; few cases, so only a rough picture):
+
+| | Before | After |
+|---|---|---|
+| Disk errors: the folder said the wrong thing | 2 of 4 | 4 of 4 |
+| Loads: a rule was missing | 4 of 5 | 3 of 5 |
+
+It follows a plain rule, but not several load rules with numbers at once, whatever the folder says: those belong in code.
+With the folder after the facts, the disk edit changed nothing; right beside the question it worked, so that's where a local model gets it. On the 14 machine-situation
+answers above, that left "what does this call for" at 3 of 8 and took "is it risky" from 5 of 6 to 3 of 6. A hosted model
+gets the folder after the facts, as when Jev was measured.
+
+**Jev with folders** (Dec 26, 2026, one run of `tests/folder_sim.py --by jev`, made-up cases, 12 seconds):
+
+| Right answers | No folder | Folder before the edit | Folder after the edit |
+|---|---|---|---|
+| Loads: a rule was missing | 3 of 5 | 3 of 5 | 5 of 5 |
+| Disk errors: the folder said the wrong thing | 4 of 4 | 2 of 4 | 4 of 4 |
+| Loads: the folder was already right | 2 of 5 | 5 of 5 | no edit |
+
+| Right answers | No folder | With the person's rules as a folder |
+|---|---|---|
+| 20 scenarios | 14 | 20 |
+| 20 kept aside | 15 | 19 |
+
+It followed the rules with numbers too. The one still wrong was given at 70%, so none was wrong while 90% sure. A wrong rule
+in a folder made right answers wrong, so a folder has to be kept right. The same five load questions without a folder scored 3 once and
+2 once: one point of difference in a single run means nothing. The rules were written for these scenarios, so real days will
+be harder.
 
 ### Expectations: an exchange is decided ahead, not reread
 
@@ -306,7 +381,8 @@ one (including a habit replaying them). Messages about no particular situation a
 |---|---|---|
 | `LINUXAI_MIND` | `ladder` | `full` restores one fresh conversation per event |
 | `LINUXAI_DECIDE_MODEL` | `off` | who makes quick decisions, unless you've chosen in the models table |
-| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first |
+| `LINUXAI_DECIDE_FIX` | `on` | after you correct a guess, the AI may make a small edit to the folder it came from |
+| `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first (not tried with Claude since it changed, see above) |
 | `LINUXAI_MIND_BATCH` | `600` | the most seconds routine work waits to be batched |
 | `LINUXAI_HABIT_AFTER` | `1` | fixes that held before a solution is replayed without the model |
 | `LINUXAI_FOLD_HOURS` | `24` | a repeat of a situation within this many hours of the last message about it is folded into that message |

@@ -92,6 +92,16 @@ def decider(core):
     return uses
 
 
+def seen(config: Config, words: list[str]) -> str:
+    """What's kept of the apps the AI has looked at (docs/SEEN.md), for the human: how much, and emptying a folder."""
+    from .seen import Seen, show
+    kept = Seen(config.home / "seen")
+    if words[:1] == ["clear"] and len(words) == 2:
+        return f"Removed {kept.clear(words[1])} from {words[1]}."
+    kept.tidy()
+    return show(kept.folders())
+
+
 def connect_core():
     from .core_client import Core
 
@@ -250,6 +260,7 @@ def repl(config: Config) -> None:
     core = connect_core()
     use_models(config, core, "thinking")
     toolbox = Toolbox(config, memory, core=core, browser=shared_browser(core), screen=shared_screen(core))
+    toolbox.decider = decider(core) if core else None
     agent = Agent(config, memory, toolbox)
     _setup_readline(config)
     ui.out(BANNER.format(title=ui.bold("LinuxAI"), mode=config.mode, model=config.model,
@@ -355,6 +366,7 @@ def mind(config: Config) -> None:
     use_models(config, core, "background")
     memory = Memory(config)
     toolbox = Toolbox(config, memory, core=core, mind=True, browser=shared_browser(core), screen=shared_screen(core))
+    toolbox.decider = decider(core) if core else None
     agent = Agent(config, memory, toolbox)
 
     import threading
@@ -563,6 +575,11 @@ def main(argv: list[str] | None = None) -> None:
         install_service()
     elif words == ["solutions"]:
         show_solutions(Memory(config))
+    elif words == ["seen"] or words[:2] == ["seen", "clear"]:
+        try:
+            print(seen(config, words[1:]))
+        except ValueError as e:
+            sys.exit(str(e))
     elif words == ["log"]:
         show_log(Memory(config))
     elif words == ["export"]:

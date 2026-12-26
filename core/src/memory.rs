@@ -289,6 +289,12 @@ impl Memory {
                            params![id, typ, fields.to_string(), t]));
     }
 
+    /// Remove one record outright (only for short-lived lists the core keeps itself, like recent guesses).
+    pub fn forget_object(&self, id: &str) {
+        let db = self.c();
+        self.wr(db.execute("DELETE FROM objects WHERE id=?1", params![id]));
+    }
+
     /// Merge fields into a stored object (provenance is kept).
     pub fn patch_object(&self, id: &str, patch: &Value) -> bool {
         let db = self.c();

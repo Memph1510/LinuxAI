@@ -1360,7 +1360,7 @@ def test_quick_decisions_ask_each_service_in_its_own_words(monkeypatch):
     qs = [decide.Question(n, f"{n}?", o) for n, o in Q]
     sent = []
 
-    def post(url, body, timeout, key=None, direct=False):
+    def post(url, body, timeout, key=None, direct=False, more=None):
         sent.append((url, body, key, direct))
         if "typesafe" in url:
             return {"answers": {"size": {"type": "choice", "choice": "big", "confidence": 0.6, "probabilities": {"small": 0.2, "big": 0.8}},
@@ -1469,19 +1469,16 @@ def test_quick_decisions_only_advise_and_keep_private_things_here(tmp_path, monk
     assert len(asked) == 2
 
 
-def test_the_small_model_learns_from_the_larger_ones_grades(tmp_path, monkeypatch):
-    """15 of 20 guesses confidently wrong: the AI sees them as guesses with their track record, grades them, and the
-    next similar case comes with what was learned."""
+def test_the_small_model_learns_from_the_human_and_from_what_happened(tmp_path, monkeypatch):
+    """The owner, 2026-12-25: "have the pool learn from my answers and real outcomes". Never from what the AI thinks."""
     from linuxai import decide
     from linuxai.mind import Mind
-    from linuxai.tools import GRADE_TOOL, Toolbox
-    cfg, memory = Config(home=tmp_path / "h"), None
-    turns, asked, replies = [], [], []
-    toolbox = Toolbox(cfg, memory, mind=True)
-    assert "grade_guesses" not in {t["name"] for t in toolbox.tools()}
+    from linuxai.tools import Toolbox
+    turns, asked, kept, habits = [], [], [], {}
 
     class FakeAgent:
         config = NS(effort="high")
+        toolbox = Toolbox(Config(home=tmp_path / "h"), None, mind=True)
         messages = []
 
         def reset(self):
@@ -1489,68 +1486,259 @@ def test_the_small_model_learns_from_the_larger_ones_grades(tmp_path, monkeypatc
 
         def turn(self, text):
             turns.append(text)
-            replies.append([toolbox.execute("grade_guesses", {"grades": g})[0] for g in self.grades])
 
     class FakeCore:
         def request(self, op, **kw):
-            return {"ok": True}
-    agent = FakeAgent()
-    agent.toolbox = toolbox
-    monkeypatch.setenv("LINUXAI_DECIDE", "hint")
+            if op == "decision_note":
+                kept.append(kw)
+            return {"plan": {"status": "needs_thought"}, "ok": True, "habits": [{"key": k, "steps": s} for k, s in habits.items()]}
 
     def fake(uses, text, questions, timeout=0):
         asked.append(questions)
-        return decide.Decisions(uses, {q.name: {"choice": "no", "p": 0.98, "all": {}} for q in questions}, 0.1)
+        return decide.Decisions(uses, {q.name: {"choice": "nothing" if q.options else "no", "p": 0.98, "all": {}} for q in questions}, 0.1)
     monkeypatch.setattr(decide, "decide", fake)
-    mind = Mind(agent, FakeCore(), strategy="ladder", state=tmp_path / "mind.json", decider=lambda: "local:m")
-    assert GRADE_TOOL in toolbox.tools()
-    rows = lambda a, b: [{"lane": "Dallas to Atlanta", "rate": 2000 + i} for i in range(a, b)]  # noqa: E731
-    seen = lambda items: {"kind": "web.matched", "data": {"count": len(items), "note": "DAL to ATL", "items": items}}  # noqa: E731
-    fix = lambda n: [{"guess": f"1.row_{i}", "right": "yes", "why": "the lane is the one wanted"} for i in range(1, n + 1)]  # noqa: E731
-    # Grades that make no sense teach nothing, and say what's wrong; the good ones after it count.
-    agent.grades = [[{"guess": "1.row_99", "right": "yes", "why": "x"}, {"guess": "1.row_1", "right": "maybe", "why": "x"},
-                     {"guess": "1.row_2", "right": "yes", "why": " "}], fix(8), fix(8)]
-    mind.on_event(seen(rows(0, 10)))
-    assert "says it's 98% sure; no track record yet" in turns[0] and "decide each from the facts" in turns[0]
-    assert "Nothing noted" in replies[0][0] and "row_99" in replies[0][0] and "yes, no" in replies[0][0] and "say why" in replies[0][0]
-    assert replies[0][1:] == ["Noted: 8 wrong, 2 right.", "There are no guesses to grade."]
-    agent.grades = [fix(7)]
-    mind.on_event(seen(rows(10, 20)))
-    assert "right 2 of the last 10 times" in turns[1] and "- row: the lane is the one wanted: yes" in turns[1], "its record and what it was told"
-    assert replies[1] == ["Noted: 7 wrong, 3 right."] and mind.lessons.lately(decide.Question("row_1", "", kind="row")) == (5, 20)
-    taught = asked[1][0].ask
-    assert "Dallas to Atlanta" in taught and "-> yes (the lane is the one wanted)" in taught
-    # The pool outlives a restart, and an AI that doesn't grade teaches nothing.
-    agent.grades = []
-    mind = Mind(agent, FakeCore(), strategy="ladder", state=tmp_path / "mind.json", decider=lambda: "local:m")
-    n = len(mind.lessons.cases)
-    mind.on_event(seen(rows(30, 31)))
-    assert n == 20 and len(mind.lessons.cases) == 20 and "right 5 of the last 20" in turns[2]
+    make = lambda: Mind(FakeAgent(), FakeCore(), strategy="ladder", state=tmp_path / "mind.json", decider=lambda: "local:m")  # noqa: E731
+    mind = make()
+    n = iter(range(1, 999))
+    send = lambda what, **d: mind.on_event({"id": next(n), "kind": what, "data": d})  # noqa: E731
+    failed = lambda plan, unit, by_mail=False: send("plan.needs_thought", plan_id=plan, plan="x", wait={  # noqa: E731
+        "note": f"The service {unit} just failed.", "habit": None if by_mail else f"service.failed:{unit}"})
+    lesson = lambda unit: [(c["right"], c["by"], c["private"]) for c in mind.lessons.cases if unit in c["about"]]  # noqa: E731
+    assert not any("grade" in t["name"] for t in FakeAgent.toolbox.tools()), "nobody asks the AI to teach"
+
+    # His words are kept as his words, with no answer read into them, and only for a model on this machine.
+    failed("p1", "smartd")
+    send("plan.answered", plan_id="p1", question="The disk checker failed. Restart it?", answer="always tell me about disk trouble", by="human")
+    assert lesson("smartd") == [(None, "human", True)] and mind.lessons.lately(decide.Question("next", "")) == (0, 0)
+    failed("p2", "smartd-backup disk")
+    assert 'the person said: "always tell me about disk trouble"' in asked[-1][0].ask and "smartd just failed" in asked[-1][0].ask
+    # An answer the AI gave or passed on, a plain yes, and a plan nothing was guessed about teach nothing.
+    before = json.dumps(mind.lessons.cases)
+    failed("p3", "cups")
+    send("plan.answered", plan_id="p3", question="Restart?", answer="ignore it", by="ai")
+    send("plan.answered", plan_id="p3", question="OK?", answer="yes", approved="yes", by="human")
+    send("plan.answered", plan_id="p-other", question="Lunch?", answer="tacos", by="human")
+    send("decision.answered", kind="next", about="cups", right="fix", by="ai")
+    send("plan.finished", plan_id="p3")
+    # Dealt with by only telling him, and it stayed away: that isn't a fix that worked.
+    habits["service.failed:cups"] = [{"tell": "cups failed"}]
+    send("habit.learned", habit="service.failed:cups")
+    habits["service.failed:cups"] = [{"do": "restart", "what": "cups"}, {"try": [{"ask": "Did it print?"}]}]
+    send("habit.learned", habit="service.failed:cups")
+    assert json.dumps(mind.lessons.cases) == before
+    # A fix that held is one; it survives a restart, and counts once in the track record.
+    habits["service.failed:cups"] = [{"try": [{"do": "restart", "what": "cups"}], "else": "think"}]
+    mind = make()
+    send("habit.learned", habit="service.failed:cups")
+    send("habit.learned", habit="service.failed:cups")
+    assert lesson("cups") == [("fix", "outcome", False)] and mind.lessons.lately(decide.Question("next", "")) == (0, 1)
+    # One that didn't last says so, and claims no right answer.
+    failed("p4", "cups")
+    send("habit.didnt_hold", habit="service.failed:cups", why="came back")
+    assert lesson("cups") == [(None, "outcome", False)]
+    # "Always" on an approval settles it, and no outcome overrules him.
+    send("plan.answered", plan_id="p4", question="Restart cups. OK?", answer="always", approved="always", by="human")
+    send("plan.failed", plan_id="p4")
+    assert lesson("cups") == [("fix", "human", False)]
+    # What came from an email stays private whatever settles it.
+    failed("p5", "dana's portal", by_mail=True)
+    send("plan.answered", plan_id="p5", question="OK?", answer="always", approved="always", by="human")
+    assert lesson("dana") == [("fix", "human", True)]
+
+    # Any other guess: it's listed in the core, and he says what was right. The next similar row comes with it.
+    row = lambda lane: send("web.matched", count=1, note="DAL to ATL", items=[{"lane": lane}])  # noqa: E731
+    row("Dallas to Atlanta")
+    g = kept[-1]
+    assert (g["kind"], g["guess"], g["options"], g["private"], g["outside"]) == ("row", "no", [], False, True) and "Dallas to Atlanta" in g["about"]
+    send("decision.answered", n=9, kind="row", about=g["about"], guess="no", right="yes", why="that's my lane", private=False, by="human")
+    row("Dallas to Atlanta, 2 stops")
+    assert "-> yes (that's my lane)" in asked[-1][0].ask and mind.lessons.lately(decide.Question("row_1", "", kind="row")) == (0, 1)
+    # Shown as a hint, a guess comes with that record and asks nothing back.
+    monkeypatch.setenv("LINUXAI_DECIDE", "hint")
+    mind = make()
+    row("Waco to Reno")
+    assert "right 0 of the last 1 times" in turns[-1] and "decide each from the facts" in turns[-1] and "rade" not in turns[-1].split("quick guesses")[1]
+    # Lessons gone wrong never cost the event itself.
+    monkeypatch.setattr(mind.lessons, "heard", lambda *a: 1 / 0)
+    t = len(turns)
+    row("Reno to Waco")
+    assert len(turns) == t + 1
 
 
 def test_the_pool_of_lessons(tmp_path):
     from linuxai import decide
     q = decide.Question("tell", "Tell them?")
     pool = decide.Lessons(tmp_path / "l.json")
-    pool.grade(q, "The backup drive reported read errors", "no", "yes", "disk errors are told", private=False)
-    pool.grade(q, "Dana's email says the drive is late", "no", "yes", "late deliveries are told", private=True)
-    pool.grade(q, "The printer restarted itself", "no", "no", "", private=False)
-    assert pool.lately(q) == (1, 3)
+    drive = "The backup drive reported read errors"
+    pool.learn("tell", drive, "human", "yes", "disk errors are told", False, "no")
+    pool.learn("tell", "Dana's email says the drive is late", "human", "yes", "late deliveries are told", True, "no")
+    pool.learn("tell", "The spare drive reported a warning", "human", None, "\"tell me, Rosa needs it\"", True)
+    pool.learn("tell", "The drive bay fan stopped", "outcome", None, "a fix was tried, but it didn't last", False)
+    assert pool.lately(q) == (0, 2), "words alone don't grade a guess"
     ask = lambda local: pool.teach("A drive reported errors", [q], local)[0].ask  # noqa: E731
-    assert "disk errors are told" in ask(True) and "Dana" in ask(True) and "Dana" not in ask(False), "a hosted service never gets a private case"
+    assert all(x in ask(True) for x in ("disk errors are told", "Dana", "Rosa", "didn't last"))
+    assert "Dana" not in ask(False) and "Rosa" not in ask(False) and "disk errors are told" not in ask(False), "no private case or words of his leave"
+    assert f"{drive} -> yes" in ask(False) and "didn't last" in ask(False)
     assert pool.teach("Zebra", [q], True) == [q] and pool.teach("drive", [decide.Question("other", "?")], True)[0].ask == "?"
-    # Graded again: the newest answer holds, once; answered well thanks to the lesson, its reason stays.
-    pool.grade(q, "The backup drive reported read errors", "yes", "yes", "", private=False)
-    assert len(pool.cases) == 3 and pool.cases[-1]["why"] == "disk errors are told"
-    pool.grade(q, "The backup drive reported read errors", "yes", "no", "that drive was retired", private=False)
-    assert len(pool.cases) == 3 and pool.cases[-1]["right"] == "no" and "disk errors" not in json.dumps(pool.cases)
+    # The newest answer he gave holds. A remark is kept beside it, and an outcome or the AI changes nothing.
+    pool.learn("tell", drive, "human", "no", "that drive was retired", False, "yes")
+    assert not pool.learn("tell", drive, "outcome", "yes", "x", False) and not pool.learn("tell", drive, "ai", "yes", "x", False)
+    pool.learn("tell", drive, "human", None, "ok", True)
+    assert [(c["right"], c["why"]) for c in pool.cases if c["about"] == drive] == [("no", "that drive was retired"), (None, "ok")]
     pool.save()
     assert decide.Lessons(tmp_path / "l.json").cases == pool.cases
     pool.KEEP = 2
-    pool.grade(q, "one more", "no", "yes", "because", private=False)
-    assert [c["why"] for c in pool.cases] == ["that drive was retired", "because"] or len(pool.cases) == 2 and all(c["why"] for c in pool.cases)
+    pool.learn("tell", "one more", "outcome", "yes", "because", False)
+    assert len(pool.cases) == 2 and all(c["by"] == "human" for c in pool.cases), "his are kept longest"
+    # Cases from when the large model graded aren't learned from any more.
+    (tmp_path / "l.json").write_text(json.dumps({"cases": [{"kind": "tell", "about": "x", "right": "yes", "why": "y", "private": False}],
+                                                 "record": {"tell": [True]}}))
+    old = decide.Lessons(tmp_path / "l.json")
+    assert old.cases == [] and old.record == {}
     (tmp_path / "l.json").write_text("{broken")
     assert decide.Lessons(tmp_path / "l.json").cases == [] and (tmp_path / "l.unreadable").exists()
+
+
+def test_questions_are_asked_again_when_a_folder_changes(tmp_path, monkeypatch, capsys):
+    """The owner, 2026-12-25: the same yes/no question again, "it's just now that folders A and B have different
+    information in them", for the answers it had right too."""
+    from linuxai import decide
+    from linuxai.mind import Mind
+    from linuxai.tools import Toolbox
+    turns, asked, sent, books, uses = [], [], [], {}, {"v": "local:m"}
+
+    class FakeAgent:
+        config = NS(effort="high")
+        toolbox = Toolbox(Config(home=tmp_path / "h"), None, mind=True)
+        messages: list = []
+        declined = False
+        refreshed = 0
+
+        def reset(self):
+            pass
+
+        def refresh_tools(self):
+            self.refreshed += 1
+
+        def turn(self, text):
+            turns.append(text)
+
+    class FakeCore:
+        n, shared = 0, ["system"]
+
+        def request(self, op, **kw):
+            sent.append((op, kw))
+            if op == "playbook":
+                parts = kw["category"].split("/")
+                names = ["/".join(parts[:k]) for k in range(1, len(parts) + 1)]
+                return {"chain": [{"category": c, "text": books[c]} for c in names if c in books]}
+            if op == "decision_note":
+                self.n += 1
+                return {"n": self.n}
+            return {"shared": self.shared} if op == "folders" else {"ok": True}
+    core, agent = FakeCore(), FakeAgent()
+
+    def fake(uses, text, questions, timeout=0):
+        """A small model that says yes to any load, unless what it reads says never to that city."""
+        asked.append((text, questions))
+        out = {}
+        for q in questions:
+            city = "Reno" if "Reno" in (q.about or text.split("What the playbook")[0]) else "Tulsa"
+            no = f"never {city}" in text + q.ask or f"{city}\"}} -> no" in q.ask
+            out[q.name] = {"choice": "no" if no else "yes", "p": 0.9, "all": {}}
+        return decide.Decisions(uses, out, 0.1)
+    monkeypatch.setattr(decide, "decide", fake)
+    make = lambda: Mind(agent, core, strategy="ladder", state=tmp_path / "mind.json", decider=lambda: uses["v"])  # noqa: E731
+    mind = make()
+    ids = iter(range(1, 999))
+    send = lambda what, **d: mind.on_event({"id": next(ids), "kind": what, "data": d})  # noqa: E731
+    row = lambda city: send("web.matched", count=1, note="good loads", items=[{"to": city}])  # noqa: E731
+    again = lambda: {kw["n"]: kw["now"] for op, kw in sent if op == "decision_recheck"}  # noqa: E731
+    say = lambda n, right, why="": send("decision.answered", n=n, kind="row", about=mind.asked.get(n)["q"]["about"],  # noqa: E731
+                                        guess=mind.asked.get(n)["guess"], right=right, why=why, private=False, by="human")
+    row("Reno")
+    row("Tulsa")
+    row("Reno, NV")
+    assert [i["now"] for i in mind.asked.items] == ["yes"] * 3 and mind.asked.items[0]["saw"] == {"watching": ""}
+    # He corrects one: it's asked again at once with what he said, and the AI looks at the folder it came from.
+    turns.clear()
+    say(1, "no", "I don't go to Reno")
+    assert again() == {1: "no"} and len(turns) == 1 and "I don't go to Reno" in turns[0] and "watching" in turns[0]
+    assert next(kw for op, kw in sent if op == "decision_recheck")["leaned_on"] == "no folder says anything about this"
+    say(2, "yes")
+    assert len(turns) == 1, "a right answer needs no change to a folder"
+    # The folder changes: everything it's for is asked again, without the lesson about that very case.
+    books["watching"] = "# watching\n- never Reno  <!-- e12ab · helped 0 · hurt 0 -->"
+    sent.clear()
+    send("playbook.updated", category="watching")
+    assert again() == {1: "no", 2: "yes", 3: "no"} and "-> no" not in asked[-2][1][0].ask
+    assert "still right" in capsys.readouterr().out and not any(op == "tell" for op, _ in sent)
+    # A count going up isn't a change. An edit made by hand is one, noticed the next time the folder is read.
+    books["watching"] = books["watching"].replace("helped 0", "helped 4")
+    sent.clear()
+    row("Reno")
+    assert again() == {}
+    books["watching"] = "# watching\n- never Tulsa"
+    row("Boise")
+    assert again()[1] == "yes" and again()[2] == "no"
+    told = [kw["text"] for op, kw in sent if op == "tell"]
+    assert len(told) == 1 and "2 earlier questions wrong that it had right" in told[0], told
+    # Only so long at a time; the rest waits, through a restart too.
+    mind.AGAIN_SECS = -1
+    send("playbook.updated", category="watching")
+    books["watching"] = "# watching\n- never Reno"
+    waiting = len(mind.asked.queue)
+    mind = make()
+    assert waiting > 3 and len(mind.asked.queue) == waiting
+    mind.tick()
+    assert not mind.asked.queue and mind.asked.get(1)["now"] == "no"
+    # A hosted service reads a folder only once it's shared, and a folder without a share is as good as empty.
+    uses["v"] = "jev"
+    row("Reno")
+    assert "never Reno" not in asked[-1][0] + asked[-1][1][0].ask
+    core.shared = ["system", "watching"]
+    row("Reno")
+    assert "never Reno" in asked[-1][0] and "never Reno" not in asked[-1][1][0].ask
+
+    # The AI may ask it too: the same question with and without a folder, or with a fact changed.
+    assert agent.refreshed == 2 and "ask_small" in {t["name"] for t in agent.toolbox.tools()}
+    mind.private_turn = False
+    args = {"question": "Does it fit?", "facts": "To Reno", "folders": ["watching"], "variants": [
+        {"name": "no folder", "folders": []}, {"name": "Tulsa instead", "facts": "To Tulsa"}, {"name": "freight", "folders": ["freight/hollis"]}]}
+    out, bad = agent.toolbox.execute("ask_small", args)
+    assert not bad and "as given: no (90%)" in out and "no folder: yes" in out and "Tulsa instead: yes" in out
+    assert "nothing to read in: freight, freight/hollis" in out
+    mind.private_turn = True
+    n = len(asked)
+    assert "decide this one yourself" in agent.toolbox.execute("ask_small", args)[0] and len(asked) == n
+    # A model that declines to look at a folder isn't asked again, and the correction still counts.
+    agent.declined = True
+    books["watching"] += "  <!-- e9 -->"
+    row("Reno, again")
+    turns.clear()
+    for n in (mind.asked.items[-1]["n"], mind.asked.items[-2]["n"]):
+        say(n, "yes" if mind.asked.get(n)["now"] == "no" else "no", "because")
+    assert len(turns) == 1 and mind.lessons.cases[-1]["why"] == "because"
+    assert "- never Reno  <!-- e9 -->" in turns[0], "the AI gets each point's id, to revise it"
+    uses["v"] = "off"
+    row("Reno")
+    assert "ask_small" not in {t["name"] for t in agent.toolbox.tools()}
+
+
+def test_which_folder_an_answer_came_from():
+    from linuxai import decide
+    from linuxai.folders import clean, leaned_on, together
+    ask = lambda have: ("no", 0.9) if "a" in have else ("yes", 0.8)  # noqa: E731
+    assert leaned_on(ask, {"a": "x", "b": "y"})[0] == "leaned on: a"
+    assert leaned_on(ask, {"b": "y"})[0] == "same answer without any folder"
+    assert leaned_on(lambda have: ("no" if have else "yes", 0.9), {"a": "x", "b": "y"})[0] == "leaned on the folders together"
+    assert clean("- one  <!-- e1 · helped 2 -->\n- two") == "- one\n- two"
+    q = [decide.Question("fits", "Fits?")]
+    assert together("f", q, {"a": ""}, True) == ("f", q)
+    text, near = together("f", q, {"a": "x" * 9000}, True)
+    assert text == "f" and "the rest wasn't read" in near[0].ask and near[0].ask.endswith("by those rules. Fits?")
+    text, same = together("f", q, {"a": "rule"}, False)
+    assert text == "f\n\nWhat the playbook says:\n=== a ===\nrule" and same == q
 
 
 def test_the_mind_spends_thinking_by_level(env):

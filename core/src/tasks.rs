@@ -26,7 +26,7 @@ fn default_ask(kind: &str, title: &str) -> (String, Value) {
     }
 }
 
-fn valid_category(c: &str) -> bool {
+pub(crate) fn valid_category(c: &str) -> bool {
     !c.is_empty() && c.len() <= 120
         && c.split('/').all(|seg| !seg.is_empty() && seg.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
 }

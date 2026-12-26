@@ -56,6 +56,19 @@ fn similarity(a: &str, b: &str) -> f64 {
     a.intersection(&b).count() as f64 / a.union(&b).count() as f64
 }
 
+/// An edit whose evidence is a single text (the human's words, say) means a list of one.
+fn evidence_as_list(e: &Value) -> Value {
+    let mut e = e.clone();
+    let listed = |v: &Value| v.as_str().map(|s| if s.trim().is_empty() { json!([]) } else { json!([s]) });
+    if let Some(l) = listed(&e["evidence"]) {
+        e["evidence"] = l;
+    }
+    if let Some(l) = listed(&e["wrong"]["evidence"]) {
+        e["wrong"]["evidence"] = l;
+    }
+    e
+}
+
 /// One parsed line of a playbook file: (section, text, entry id if it carries one).
 type Line = (String, String, Option<String>);
 
@@ -217,6 +230,8 @@ impl Core {
     /// evidence?} | {op: retire, id}]. `validation`: [{case, verdict: same|better|worse, note}] for every case
     /// the core asks about. `source`: "ai" (gated) or "human" (applied directly).
     pub fn playbook_edit(self: &Arc<Self>, cat: &str, edits: &[Value], validation: &[Value], reason: &str, source: &str) -> Value {
+        let edits: Vec<Value> = edits.iter().map(evidence_as_list).collect();
+        let edits = &edits[..];
         self.playbook_sync(cat);
         if reason.trim().is_empty() {
             return json!({"ok": false, "error": "say why the playbook is changing (reason)"});
