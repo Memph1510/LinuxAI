@@ -1360,7 +1360,7 @@ def test_quick_decisions_ask_each_service_in_its_own_words(monkeypatch):
     qs = [decide.Question(n, f"{n}?", o) for n, o in Q]
     sent = []
 
-    def post(url, body, timeout, key=None, direct=False):
+    def post(url, body, timeout, key=None, direct=False, more=None):
         sent.append((url, body, key, direct))
         if "typesafe" in url:
             return {"answers": {"size": {"type": "choice", "choice": "big", "confidence": 0.6, "probabilities": {"small": 0.2, "big": 0.8}},

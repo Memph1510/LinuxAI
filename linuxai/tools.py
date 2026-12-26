@@ -2470,7 +2470,7 @@ class Toolbox:
         except Exception as e:  # noqa: BLE001 - a full disk mustn't stop the look itself
             ui.out(ui.dim(f"  (couldn't keep what was seen: {e})"))
 
-    def t_seen(self, op: str, folder: str | None = None, id: str | None = None, path: str | None = None, find: str | None = None,  # noqa: A002
+    def t_seen(self, op: str, folder: str | None = None, id: str | None = None, path: str | None = None, find: str | None = None,
                question: str | None = None, options: list | None = None) -> str:
         def when(t: float) -> str:
             return time.strftime("%b %-d %-I:%M %p", time.localtime(t))
