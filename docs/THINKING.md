@@ -84,7 +84,7 @@ earlier cases are put in front of the question. What goes in, in `note` and `hin
 | A fix failed, or the situation came back too soon | that it didn't work or didn't last, with no right answer claimed |
 
 - **Only you and events teach.** The core records who answered, and an answer the AI gave or passed on teaches nothing. The
-  background AI isn't asked for its opinion of the guesses. (Until Dec 25, 2026 it graded them; Anthropic's API refused
+  background AI isn't asked to grade the guesses. (Until Dec 25, 2026 it graded them; Anthropic's API refused
   every simulated turn that asked for it, category `reasoning_extraction`, and the owner chose this instead.)
 - **You outrank outcomes**: how something turned out never replaces what you said about it. Your newest answer replaces your
   older one.
@@ -116,6 +116,47 @@ Two things that didn't work with Qwen3 4B: teaching only from mistakes (told onl
 
 **The larger model** got 20 of 20 right when shown no guesses. Whether 15 confidently wrong guesses of 20 mislead it isn't
 known (`--mislead`).
+
+### Folders, and asking again
+
+The small model itself never changes. What changes is what it's given, and all of that is known: the facts, similar
+earlier cases, and the **folders** for that kind of question. The folders are the playbooks, so you can open and edit them.
+
+| Question about | Folders |
+|---|---|
+| A situation on the machine | its category, usually `system` |
+| A new row on a watched page | `watching` |
+| Something you asked for | `requests`, and the task's category |
+| Finished work | `finished` |
+
+- **Every guess keeps what it came from**: which folders, in which version (`decide_asked.json`, the latest 200).
+- **When a folder changes**, by the AI's edit or yours by hand (noticed the next time it's read), the questions it's for are asked
+  again: those with a known right answer first, right ones included, 40 at most, 5 seconds at a time. The lesson about that
+  very case is left out, so it shows what the folder does. `linuxai-core decisions` shows the new answers, and you're told
+  if a change made earlier right answers wrong.
+- **When you correct a guess**, it's asked again at once: with your lesson, and without each folder, to see what the wrong
+  answer rested on ("leaned on: watching", or "same answer without any folder", which means the folder isn't what drives it).
+- **Then the AI looks at the folder** and makes one small edit if it's missing what you said (`LINUXAI_DECIDE_FIX=off`
+  stops this). Playbook rules hold: a change to a point you wrote waits for your OK. If the model declines, it isn't asked again until a restart.
+- **The AI can ask the small model itself** (`ask_small`): the same question with other folders or one fact changed.
+- **What a hosted service may read**: only folders you share, `linuxai-core decisions share watching` (`unshare` takes it
+  back). `system` is shared from the start, as before. In work that may quote an email the AI can't ask a hosted one at all.
+
+**Tried with the real larger model** (Dec 25, 2026, `tests/folder_sim.py`, three made-up corrections): not refused. It added the
+missing rule, corrected the wrong one, and left alone the folder that already said it. One case through the whole background
+AI came out the same. About $0.24 in all.
+
+**What the edits did for Qwen3 4B** (right answers, folder before and after the edit; few cases, so only a rough picture):
+
+| | Before | After |
+|---|---|---|
+| Disk errors: the folder said the wrong thing | 2 of 4 | 4 of 4 |
+| Loads: a rule was missing | 4 of 5 | 3 of 5 |
+
+It follows a plain rule, but not several load rules with numbers at once, whatever the folder says: those belong in code.
+With the folder after the facts, the disk edit changed nothing; right beside the question it worked, so that's where a local model gets it. On the 14 machine-situation
+answers above, that left "what does this call for" at 3 of 8 and took "is it risky" from 5 of 6 to 3 of 6. A hosted model
+gets the folder after the facts, as when Jev was measured. Jev hasn't been measured with changed folders.
 
 ### Expectations: an exchange is decided ahead, not reread
 
@@ -322,6 +363,7 @@ one (including a habit replaying them). Messages about no particular situation a
 |---|---|---|
 | `LINUXAI_MIND` | `ladder` | `full` restores one fresh conversation per event |
 | `LINUXAI_DECIDE_MODEL` | `off` | who makes quick decisions, unless you've chosen in the models table |
+| `LINUXAI_DECIDE_FIX` | `on` | after you correct a guess, the AI may make a small edit to the folder it came from |
 | `LINUXAI_DECIDE` | `note` | `note` only records them beside what the AI did; `hint` shows them to the AI first (not tried with Claude since it changed, see above) |
 | `LINUXAI_MIND_BATCH` | `600` | the most seconds routine work waits to be batched |
 | `LINUXAI_HABIT_AFTER` | `1` | fixes that held before a solution is replayed without the model |

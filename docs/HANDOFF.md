@@ -68,6 +68,7 @@ wasn't checked, and honest uncertainty. Measured claims, not adjectives. They th
 | `core/src/mail.rs`, `send.rs` | Email in (IMAP → sanitize → extract claims → checks) and out (`send_email` over SMTP) |
 | `core/src/agreements.rs`, `jobs.rs`, `watch.rs` | Agreements checked against documents; background jobs; page watches |
 | `core/src/decisions.rs` | The small model's recent guesses, and the human's answers to them (`linuxai-core decisions`; THINKING.md) |
+| `linuxai/folders.py` | What the small model works from, and asking again when a playbook changes (THINKING.md) |
 | `core/src/calendar.rs`, `tasks.rs`, `playbooks.rs`, `prompts.rs` | Calendar, tasks (micro/macro, human steps), playbooks + cases, prompt library |
 | `core/src/browser.rs`, `workspace.rs`, `compositor.rs`, `reach.rs`, `voice.rs`, `images.rs`, `blender.rs`, `craft.rs`, `models.rs` | Organs: shared Chromium, the Workspace screen, Hyprland control, texting the human, voice, pictures, Blender, the 15 Craft apps, which model does which job |
 | `core/src/tests.rs` (+ tests inside modules) | 106 Rust tests |

@@ -1644,7 +1644,7 @@ def test_questions_are_asked_again_when_a_folder_changes(tmp_path, monkeypatch, 
         out = {}
         for q in questions:
             city = "Reno" if "Reno" in (q.about or text.split("What the playbook")[0]) else "Tulsa"
-            no = f"never {city}" in text or f"{city}\"}} -> no" in q.ask
+            no = f"never {city}" in text + q.ask or f"{city}\"}} -> no" in q.ask
             out[q.name] = {"choice": "no" if no else "yes", "p": 0.9, "all": {}}
         return decide.Decisions(uses, out, 0.1)
     monkeypatch.setattr(decide, "decide", fake)
@@ -1695,10 +1695,10 @@ def test_questions_are_asked_again_when_a_folder_changes(tmp_path, monkeypatch, 
     # A hosted service reads a folder only once it's shared, and a folder without a share is as good as empty.
     uses["v"] = "jev"
     row("Reno")
-    assert "never Reno" not in asked[-1][0]
+    assert "never Reno" not in asked[-1][0] + asked[-1][1][0].ask
     core.shared = ["system", "watching"]
     row("Reno")
-    assert "never Reno" in asked[-1][0]
+    assert "never Reno" in asked[-1][0] and "never Reno" not in asked[-1][1][0].ask
 
     # The AI may ask it too: the same question with and without a folder, or with a fact changed.
     assert agent.refreshed == 2 and "ask_small" in {t["name"] for t in agent.toolbox.tools()}
@@ -1726,13 +1726,19 @@ def test_questions_are_asked_again_when_a_folder_changes(tmp_path, monkeypatch, 
 
 
 def test_which_folder_an_answer_came_from():
+    from linuxai import decide
     from linuxai.folders import clean, leaned_on, together
     ask = lambda have: ("no", 0.9) if "a" in have else ("yes", 0.8)  # noqa: E731
     assert leaned_on(ask, {"a": "x", "b": "y"})[0] == "leaned on: a"
     assert leaned_on(ask, {"b": "y"})[0] == "same answer without any folder"
     assert leaned_on(lambda have: ("no" if have else "yes", 0.9), {"a": "x", "b": "y"})[0] == "leaned on the folders together"
     assert clean("- one  <!-- e1 · helped 2 -->\n- two") == "- one\n- two"
-    assert together("f", {"a": ""}) == "f" and "the rest wasn't read" in together("f", {"a": "x" * 9000})
+    q = [decide.Question("fits", "Fits?")]
+    assert together("f", q, {"a": ""}, True) == ("f", q)
+    text, near = together("f", q, {"a": "x" * 9000}, True)
+    assert text == "f" and "the rest wasn't read" in near[0].ask and near[0].ask.endswith("by those rules. Fits?")
+    text, same = together("f", q, {"a": "rule"}, False)
+    assert text == "f\n\nWhat the playbook says:\n=== a ===\nrule" and same == q
 
 
 def test_the_mind_spends_thinking_by_level(env):

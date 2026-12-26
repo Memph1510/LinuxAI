@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from . import decide
@@ -28,12 +29,17 @@ def version(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:10] if text else ""
 
 
-def together(facts: str, folders: dict[str, str]) -> str:
-    """The facts, then what the folders say about such things."""
+def together(facts: str, questions: list[decide.Question], folders: dict[str, str], local: bool) -> tuple[str, list[decide.Question]]:
+    """The facts and the questions with what the folders say put in. A small local model only follows a folder that's right
+    beside the question (measured, docs/THINKING.md); a hosted one gets it after the facts, once for all the questions."""
     shown = "\n\n".join(f"=== {name} ===\n{text}" for name, text in folders.items() if text)
     if not shown:
-        return facts
-    return f"{facts}\n\nWhat the playbook says:\n{shown[:MOST]}" + ("\n[cut here: the rest wasn't read]" if len(shown) > MOST else "")
+        return facts, questions
+    says = f"What the playbook says:\n{shown[:MOST]}" + ("\n[cut here: the rest wasn't read]" if len(shown) > MOST else "")
+    if not local:
+        return f"{facts}\n\n{says}", questions
+    turn = "Now the text at the top, by those rules. "
+    return facts, [replace(q, ask=f"{says}\n\n" + ("" if turn in q.ask else turn) + q.ask) for q in questions]
 
 
 def question(d: dict) -> decide.Question:

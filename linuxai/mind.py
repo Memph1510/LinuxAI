@@ -314,8 +314,8 @@ class Mind:
         return out
 
     def _answer(self, uses: str, facts: str, questions: list, given: dict[str, str], but: str = "") -> decide.Decisions:
-        taught = self.lessons.teach(facts, questions, decide.is_local(uses), but)
-        return decide.decide(uses, folders.together(facts, given), taught)
+        local = decide.is_local(uses)
+        return decide.decide(uses, *folders.together(facts, self.lessons.teach(facts, questions, local, but), given, local))
 
     def _quick(self, about: tuple[str, list], private: bool, names: tuple[str, ...] = ()) -> tuple[decide.Decisions, dict[str, str]] | None:
         """A small model's answers and the folder versions it had, or None: off, not allowed to see this, or not working.
@@ -417,7 +417,7 @@ class Mind:
         for v in [{"name": "as given"}, *(variants or [])[:8]]:
             names = v.get("folders") if v.get("folders") is not None else folder_names or []
             given = self._folders(chain(*map(str, names)), local)
-            a = decide.decide(uses, folders.together(str(v.get("facts") or facts), given), [q]).answers["asked"]
+            a = decide.decide(uses, *folders.together(str(v.get("facts") or facts), [q], given, local)).answers["asked"]
             empty = [n for n, t in given.items() if not t]
             out.append(f"- {v.get('name') or 'variant'}: {a['choice']} ({a['p']:.0%})" + (f" [nothing to read in: {', '.join(empty)}]" if empty else ""))
         return "A small model's guesses, from only what's named:\n" + "\n".join(out)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The human corrects a quick decision, the larger model fixes the folder it came from, and the same questions are asked again.
 
-  python3 tests/folder_sim.py --keep edits.json              # the larger model, for real (ANTHROPIC_API_KEY; a few cents)
-  python3 tests/folder_sim.py --keep edits.json --full       # one case through the whole background AI, its own prompt and tools
+  python3 tests/folder_sim.py --keep edits.json              # the larger model, for real (ANTHROPIC_API_KEY; about 3 cents)
+  python3 tests/folder_sim.py --keep edits.json --full       # one case through the whole background AI, its own prompt and tools (about 20 cents)
   python3 tests/folder_sim.py --by local:qwen3-4b --use edits.json   # ask the small model before and after those edits
 
 Three made-up corrections: a folder that's missing something, one that says the wrong thing, and one that already says it
@@ -101,7 +101,7 @@ def full(model: str) -> None:
     u = agent.usage
     print(f"whole agent: ok={ok} declined={agent.declined} error={agent.last_error}")
     print("   edits:", json.dumps([kw for op, kw in calls if op == "playbook_edit"], default=str)[:1500])
-    print(f"   tokens: {u}; about ${(u['input'] * 4 + u['cache_write'] * 8 + u['cache_read'] * 0.4 + u['output'] * 20) / 1e6:.3f} at most")
+    print(f"   tokens: {u}; about ${((u['input'] - u['cache_write'] - u['cache_read']) * 4 + u['cache_write'] * 8 + u['cache_read'] * 0.4 + u['output'] * 20) / 1e6:.3f} at most")
 
 
 def small(by: str, use: Path) -> None:
@@ -111,7 +111,7 @@ def small(by: str, use: Path) -> None:
         q = decide.Question("fits", ask)
         said = {}
         for label, given in (("no folder", {}), ("before", {folder: folders.clean(text)}), ("after", {folder: folders.clean(after)})):
-            said[label] = [decide.decide(by, folders.together(facts, given), [q]).answers["fits"]["choice"] for facts, _ in cases]
+            said[label] = [decide.decide(by, *folders.together(facts, [q], given, decide.is_local(by))).answers["fits"]["choice"] for facts, _ in cases]
         print(f"{name} ({folder}): " + ", ".join(f"{k} {sum(a == c[1] for a, c in zip(v, cases, strict=True))}/{len(cases)}" for k, v in said.items()))
         for (facts, right), was, now in zip(cases, said["before"], said["after"], strict=True):
             print(f"   {'ok   ' if now == right else 'WRONG'} {was} -> {now}   {facts}")
